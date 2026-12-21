@@ -185,6 +185,7 @@ pub fn composer_changed(s: &mut State, tx: &mut Tx) {
 pub fn capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.mods.cmd
         && !s.account.blocks_mail()
+        && s.attachments.is_none()
         && !s.help
         && s.settings_panel.is_none()
         && s.search.prompt.is_none()

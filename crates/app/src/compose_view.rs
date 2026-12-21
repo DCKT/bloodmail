@@ -236,6 +236,89 @@ pub fn composer(s: &State, theme: &Theme, dark: bool) -> El {
                 }
             }
         }
+        let files = &editor.draft.attachments;
+        let summary = if editor.loading_files.is_some() {
+            "Reading files…".into()
+        } else if files.is_empty() {
+            match crate::help::bound(
+                s.engine.keymap(),
+                s.mode,
+                keymap::Context::Composer,
+                Action::AttachFiles,
+            )
+            .as_deref()
+            {
+                Some("<S-D-a>" | "<D-S-a>") => "⇧⌘A".into(),
+                Some(other) => other.into(),
+                None => String::new(),
+            }
+        } else {
+            format!(
+                "{} file{} · {} bytes",
+                files.len(),
+                if files.len() == 1 { "" } else { "s" },
+                files.iter().map(|file| file.bytes().len()).sum::<usize>()
+            )
+        };
+        pane = pane.child(
+            row()
+                .center_y()
+                .gap(8.)
+                .child(button(
+                    "compose-attach",
+                    "Attach files…",
+                    theme,
+                    Action::AttachFiles,
+                ))
+                .child(
+                    text(summary)
+                        .key("compose-file-summary")
+                        .font(type_::LABEL)
+                        .color(theme.text_secondary),
+                ),
+        );
+        if !files.is_empty() {
+            let mut rows = col()
+                .w_full()
+                .h(26. * files.len().min(3) as f32)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                });
+            for (index, file) in files.iter().enumerate() {
+                rows = rows.child(
+                    row()
+                        .w_full()
+                        .h(26.)
+                        .gap(8.)
+                        .center_y()
+                        .child(
+                            text(file.name().to_owned())
+                                .key(format!("compose-file-{index}"))
+                                .font(type_::LABEL)
+                                .color(theme.text)
+                                .grow(1.)
+                                .min_w(0.)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!("{} bytes", file.bytes().len()))
+                                .font(type_::LABEL)
+                                .color(theme.text_secondary),
+                        )
+                        .child(
+                            text("Remove")
+                                .key(format!("compose-remove-{index}"))
+                                .role("button")
+                                .font(type_::LABEL)
+                                .color(theme.text)
+                                .px(6.)
+                                .py(3.)
+                                .on_press(move |s: &mut State, _: &mut Tx| s.remove_file(index)),
+                        ),
+                );
+            }
+            pane = pane.child(rows);
+        }
         pane = pane.child(field(s, theme, Field::Body));
     }
     if let Some(dialog) = decision(s, theme) {

@@ -51,6 +51,7 @@ V = "visual_select"
 v = "visual_select"
 
 [normal.reader]
+A = "attachments"
 j = "scroll_down"
 k = "scroll_up"
 "<C-d>" = "half_page_down"
@@ -72,6 +73,7 @@ yy = "copy_text"
 gx = "open_in_browser"
 
 [normal.composer]
+"<D-S-a>" = "attach_files"
 ZZ = "send"
 i = "enter_insert"
 "<D-CR>" = "send"
@@ -108,6 +110,7 @@ v = "exit_mode"
 "<D-k>" = "palette"
 
 [insert.composer]
+"<D-S-a>" = "attach_files"
 "<D-CR>" = "send"
 
 [command.global]

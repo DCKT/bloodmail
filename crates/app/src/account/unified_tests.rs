@@ -15,6 +15,10 @@ const A: &str = "me@alpha.invalid";
 const B: &str = "me@beta.invalid";
 // Both inboxes use the same Gmail IDs. Stagger dates to interleave their rows.
 fn setup() -> (tempfile::TempDir, State) {
+    setup_with_attachment(false)
+}
+
+fn setup_with_attachment(attach: bool) -> (tempfile::TempDir, State) {
     let d = tempfile::tempdir().unwrap();
     let db = |owner: &str, delta: i64| {
         let path = d.path().join(owner);
@@ -23,6 +27,16 @@ fn setup() -> (tempfile::TempDir, State) {
         let raw = format!(
             "From: Sender <sender@example.org>\r\nTo: {owner}, person@example.org\r\nMessage-ID: <test@example.org>\r\nSubject: Welcome to rune-mail\r\n\r\nquote {owner}"
         );
+        let raw = if attach {
+            format!(
+                "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n\
+                 --test\r\nContent-Type: text/plain\r\n\r\nSee attached\r\n\
+                 --test\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Disposition: attachment; filename=shared.bin\r\n\r\n{owner}\r\n--test--\r\n"
+            )
+        } else {
+            raw
+        };
         writer
             .set_body(
                 "t00000-2",
@@ -213,5 +227,25 @@ fn mailto_uses_selected_sender_and_drops_cancelled_link() {
     let draft = &s.writing.editor.as_ref().unwrap().draft;
     assert_eq!(draft.to[0].address, "second@example.org");
     assert_eq!(draft.subject, "Review");
+    stop(&s);
+}
+
+#[test]
+fn attachments_use_the_selected_mailbox_even_when_ids_and_names_match() {
+    let (_d, mut s) = setup_with_attachment(true);
+    s.handle_key(keymap::Key::char('j'), 1000, false);
+    s.apply_action(Action::OpenThread, 1, false);
+    s.handle_key(keymap::Key::char('A'), 1100, false);
+    let (path, message, ordinal, name) = s.attachment_request().unwrap();
+    assert_eq!(&path, s.mailbox_path(Some(B)).unwrap());
+    assert_eq!(message, "t00000-2");
+    assert_eq!(name, "shared.bin");
+    let raw = Store::open_readonly(&path)
+        .unwrap()
+        .get_raw(&message)
+        .unwrap()
+        .unwrap();
+    let bytes = mail_core::mime::attachment_bytes(&raw, ordinal, &name).unwrap();
+    assert_eq!(bytes, B.as_bytes());
     stop(&s);
 }

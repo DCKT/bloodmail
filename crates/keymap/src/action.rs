@@ -159,6 +159,8 @@ actions! {
     GoDrafts => "go_drafts",
     GoAllMail => "go_all_mail",
     GoLabel => "go_label",
+    AttachFiles => "attach_files",
+    Attachments => "attachments",
     LinkHints => "link_hints",
     LoadImages => "load_images",
     CopyText => "copy_text",

@@ -115,6 +115,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(palette) = &s.palette {
         root = root.child(palette_overlay(s, palette, &t, overlay_top));
     }
+    if let Some(panel) = &s.attachments {
+        root = root.child(panel.view(&t, overlay_top, overlay_height, cx.window_size().0));
+    }
     if s.help {
         root = root.child(help_overlay(s, &t, overlay_top, overlay_height));
     }

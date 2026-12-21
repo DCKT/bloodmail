@@ -61,3 +61,9 @@ x = "star"
 Modes: normal visual insert command hint. Scopes: global, mail (list + reader), list, reader, composer.
 A binding may not be a prefix of another binding in the same mode and context; insert, command and
 hint modes take single keys only. With counts on, keys `1`-`9` cannot start a binding.
+
+Both presets bind `A` in `normal.reader` to `attachments`. While the picker
+is open the app handles selection, preview, save and dismissal directly.
+
+Both presets bind `<D-S-a>` to `attach_files` in `normal.composer` and
+`insert.composer`. Use the composer palette to remove files by number.

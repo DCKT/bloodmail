@@ -269,3 +269,13 @@ fn preset_sequences() {
         vec![Outcome::Pending, act(Send)]
     );
 }
+
+#[test]
+fn attachment_shortcuts_follow_the_active_pane() {
+    for preset in [Preset::Vim, Preset::Gmail] {
+        resolves(preset, Normal, Reader, &[("A", Attachments)]);
+        for mode in [Normal, Insert] {
+            resolves(preset, mode, Composer, &[("<D-S-a>", AttachFiles)]);
+        }
+    }
+}

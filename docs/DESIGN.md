@@ -46,7 +46,7 @@ Rules:
 1. No network on the keypress path. Every view reads local data.
 2. Actions are optimistic: write locally, enqueue an op, UI updates the same frame. The sync thread pushes the op; on failure it reverts and shows a toast.
 3. Every action records its inverse, so undo always works.
-4. Send waits 5 s in the outbox (undo send).
+4. Send waits in the outbox for a configurable undo period, ten seconds by default.
 
 ### Sync
 
@@ -143,6 +143,7 @@ Rules learned in spike S1 (the capture hook does not see everything: IME commits
 | Command line / palette | `:` / `⌘K` | `⌘K` |
 | Go to inbox, starred, sent, drafts, all mail | `gi` `gs` `gt` `gd` `ga` | `g i` `g s` `g t` `g d` `g a` |
 | Go to label (picker) | `gl` | `g l` |
+| Received attachments | `A` | `A` |
 | Link hints | `f` | `F` |
 | Copy message text | `yy` | |
 | Open original in browser | `gx` | |
@@ -152,7 +153,7 @@ Composer (plain text, `Tab` cycles To / Cc / Bcc / Subject / Body):
 
 - vim: opens in INSERT. `Esc` goes to composer NORMAL: `ZZ` or `:x` sends, `:w` saves the draft, `:q!` discards, `i` returns to INSERT.
 - gmail: `Esc` closes and keeps the draft.
-- Both: `⌘↵` sends.
+- Both presets use `⇧⌘A` to attach files and `⌘↵` to send.
 - Later: vim motions inside the body (needs the `TextEdit` caret API, not documented yet).
 
 ## Performance budget
@@ -195,7 +196,7 @@ crates/
 **M5 Polish** covers keyboard presets, help, account lifecycle, startup settings, inbox performance and a locally signed macOS app. See [measurements and remaining limits](M5.md#slice-d-review-2026-12-21).
 **M6 Accounts** uses isolated Gmail caches, account-qualified thread keys and a merged inbox projection. All accounts runs an independent sync actor per connected mailbox. See [M6](M6.md).
 
-**M7** covers viewing and saving received attachments.
+**[M7](M7.md)** covers previewing, saving, forwarding and sending attachments. The composer captures file bytes at selection and persists them with the draft and delayed send.
 
 Current status and next steps are in [ROADMAP.md](ROADMAP.md).
 

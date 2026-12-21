@@ -17,38 +17,85 @@ pub struct ParsedMessage {
 pub fn parse_raw(raw: &[u8]) -> Option<ParsedMessage> {
     let msg = MessageParser::default().parse(raw)?;
     let mut text: Vec<String> = msg.text_bodies().map(|t| t.into_owned()).collect();
-    let html: Vec<_> = msg
-        .html_body()
-        .filter(|p| matches!(p.kind(), PartKind::Html))
-        .filter_map(|p| p.text())
-        .collect();
-    // Only parts the HTML actually embeds via cid: are hidden. Disposition
-    // alone is unreliable: Apple Mail sends real PDFs as `inline` and
-    // Outlook adds Content-IDs to ordinary attachments.
-    let referenced = cid_references(&html.join("\n"));
+    let html = message_html(&msg);
     let mut names = Vec::new();
-    for a in msg.attachments() {
+    for (name, a) in visible_attachments(&msg, &html) {
+        names.push(name);
         if let Some(inner) = a.nested() {
             let subject = inner.subject().unwrap_or("(no subject)");
-            names.push(format!("{subject}.eml"));
             let body: Vec<_> = inner.text_bodies().collect();
             text.push(format!(
                 "--- Forwarded message ---\nSubject: {subject}\n\n{}",
                 body.join("\n")
             ));
-        } else if a.content_id().is_some_and(|cid| {
-            referenced.contains(&cid.trim().trim_matches(['<', '>']).to_ascii_lowercase())
-        }) {
-            // embedded image: shown by the HTML, not a user-facing attachment
-        } else {
-            names.push(a.attachment_name().unwrap_or("(unnamed)").to_string());
         }
     }
     Some(ParsedMessage {
         text: (!text.is_empty()).then(|| text.join("\n")),
-        html: (!html.is_empty()).then(|| html.join("\n")),
+        html: (!html.is_empty()).then_some(html),
         attachment_names: names,
     })
+}
+
+fn message_html(msg: &mail_parser::Message<'_>) -> String {
+    msg.html_body()
+        .filter(|p| matches!(p.kind(), PartKind::Html))
+        .filter_map(|p| p.text())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn visible_attachments<'a>(
+    msg: &'a mail_parser::Message<'_>,
+    html: &str,
+) -> impl Iterator<Item = (String, mail_parser::MessagePart<'a>)> {
+    // Outlook assigns CIDs to ordinary attachments. Hide only embedded parts.
+    let referenced = cid_references(html);
+    msg.attachments().filter_map(move |a| {
+        let name = if let Some(inner) = a.nested() {
+            format!("{}.eml", inner.subject().unwrap_or("(no subject)"))
+        } else if a.content_id().is_some_and(|cid| {
+            referenced.contains(&cid.trim().trim_matches(['<', '>']).to_ascii_lowercase())
+        }) {
+            return None;
+        } else {
+            a.attachment_name()
+                .filter(|n| !n.is_empty())
+                .unwrap_or("(unnamed)")
+                .to_string()
+        };
+        // SQLite stores one name per line.
+        Some((name.replace(['\r', '\n'], " "), a))
+    })
+}
+
+/// Decode only visible files for forwarding. A cache mismatch fails the whole operation.
+pub fn forward_attachments(
+    raw: &[u8],
+    expected: &[String],
+) -> crate::Result<Vec<crate::Attachment>> {
+    let invalid = || crate::Error::Decode("original attachments unavailable".into());
+    let msg = MessageParser::default().parse(raw).ok_or_else(invalid)?;
+    let html = message_html(&msg);
+    if !visible_attachments(&msg, &html)
+        .map(|(name, _)| name)
+        .eq(expected.iter().cloned())
+    {
+        return Err(invalid());
+    }
+    crate::attachment::decode(visible_attachments(&msg, &html))
+}
+
+/// The ordinal is in the same order as ParsedMessage::attachment_names.
+/// Reject stale metadata and malformed transfer encodings instead of saving corrupt data.
+pub fn attachment_bytes(raw: &[u8], ordinal: usize, expected: &str) -> Option<Vec<u8>> {
+    let msg = MessageParser::default().parse(raw)?;
+    let (name, part) = visible_attachments(&msg, &message_html(&msg)).nth(ordinal)?;
+    if name != expected {
+        return None;
+    }
+    let (data, issues) = part.decoded_checked();
+    issues.is_empty().then(|| data.into_owned())
 }
 
 /// Parts of a raw message that carry a Content-ID, keyed by the lowercase id without angle brackets
@@ -189,6 +236,24 @@ mod tests {
         let p = parse_raw(&raw).unwrap();
         assert_eq!(p.attachment_names, vec!["report.pdf"]);
         assert!(!p.text.unwrap().contains("PDF"));
+    }
+
+    #[test]
+    fn attachment_order_and_transfer_decoding() {
+        let raw = base()
+            .text_body("see attached")
+            .attachment("application/octet-stream", "same.bin", vec![0, 255, 1])
+            .attachment("application/octet-stream", "same.bin", vec![2, 3])
+            .write_to_vec()
+            .unwrap();
+        assert_eq!(
+            parse_raw(&raw).unwrap().attachment_names,
+            ["same.bin", "same.bin"]
+        );
+        assert_eq!(attachment_bytes(&raw, 0, "same.bin").unwrap(), [0, 255, 1]);
+        assert_eq!(attachment_bytes(&raw, 1, "same.bin").unwrap(), [2, 3]);
+        assert!(attachment_bytes(&raw, 1, "different").is_none());
+        assert!(attachment_bytes(&raw, 2, "same.bin").is_none());
     }
 
     #[test]
@@ -353,6 +418,14 @@ Content-Disposition: inline; filename=logo.png\r\nContent-Transfer-Encoding: bas
 Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n",
         );
         assert_eq!(parse_raw(&raw).unwrap().attachment_names, vec!["a.pdf"]);
+        assert_eq!(attachment_bytes(&raw, 0, "a.pdf").unwrap(), b"%PDF-");
+        let files = forward_attachments(&raw, &["a.pdf".into()]).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].bytes(), b"%PDF-");
+        assert!(forward_attachments(&raw, &[]).is_err());
+        assert!(attachment_bytes(&raw, 1, "a.pdf").is_none());
+        let bad = String::from_utf8(raw).unwrap().replace("JVBERi0=", "!!!!");
+        assert!(attachment_bytes(bad.as_bytes(), 0, "a.pdf").is_none());
     }
 
     #[test]

@@ -1,0 +1,12 @@
+[
+  {"t":0.1,"type":"key","name":"Enter"},
+  {"t":0.7,"type":"tap","key":"attachments"},
+  {"t":1.1,"type":"mark","name":"picker"},
+  {"t":1.2,"type":"tap","key":"attachment-7"},
+  {"t":1.5,"type":"type","text":"j"},
+  {"t":1.9,"type":"mark","name":"last"},
+  {"t":2.0,"type":"key","name":"Escape"},
+  {"t":2.5,"type":"mark","name":"reader"},
+  {"t":2.6,"type":"type","text":"A"},
+  {"t":3.0,"type":"mark","name":"keyboard"}
+]

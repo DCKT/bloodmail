@@ -32,6 +32,10 @@ transitions still need a real-window check.
   returns to Normal; `Esc`/`V`/`v` cancels. Selection is by thread id, stable across
   `ThreadsChanged`. Gmail's `x` toggles a thread into a marked set (`✓` rows); actions apply to
   the marked set when it is non-empty and clear the marks.
+- **Inbox updates** patch the rows named in each event. If the count and window
+  position imply a change below the loaded rows, the app checks the window
+  against a single SQLite snapshot before choosing the next thread. This covers
+  a read event arriving after a subsequent archive has committed.
 - **Read on open**: opening an unread conversation queues a mark-read action and keeps its unread messages expanded on arrival in the reader. Offscreen previews and automatic advance after triage leave unread state alone.
 - **Undo**: the status area shows "Archived 3 · u to undo" (gmail: `z`) for ~8 s. The last
   100 actions are kept for the core's 60-second undo window. Repeated undo keys submit them
@@ -295,3 +299,29 @@ RUNE_MAIL_PERF_DB="$TMPDIR/100k.db" cargo test --release -p app --test perf -- -
 The measurements report offscreen time to readable pixels, scripted frame CPU and process
 resident size separately from reducer time. Use the same fixture for comparisons. Windowless
 results leave physical input-to-display latency to a real-window measurement.
+
+## Received attachments
+
+In a thread, press `A` or click the attachment count above the reader. The list
+includes files from cached messages, in message order. Move with `j`/`k` or
+the arrow keys. Press Enter or Space for Quick Look (PDF, PNG, JPEG or UTF-8
+text with a matching extension). Press `s` to save a file to Downloads.
+Duplicate names get numbered suffixes. Escape returns to the reader.
+
+The worker uses the selected account's local raw message. It marks files with
+macOS quarantine before publishing them. Quick Look uses a private temporary
+directory for the life of the preview. Closing the picker cancels a preview.
+An explicitly requested save continues after the picker closes.
+
+## Sending files
+
+In the composer choose **Attach files…** or press ⇧⌘A. Select regular files
+(up to 100 and 20 MiB combined). The composer shows their names and sizes.
+Click **Remove** or use ⌘K, search for “Remove file”, select a numbered entry
+with the arrow keys and press Enter. Duplicate names remain separate.
+
+The app reads the whole selection in the background. A failed selection adds
+nothing. Wait for loading to finish before sending or closing the draft.
+Each saved draft contains its own copy of the selected bytes. A forward
+includes the original message's visible files when all are available.
+Replies start without attachments. Verify the list before sending.

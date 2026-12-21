@@ -347,6 +347,7 @@ impl State {
         self.toast = None;
         self.web.reset_mailbox();
         self.writing.reply_request = None;
+        self.writing.forwarding = None;
         let mut effects = self.set_mailbox(mailbox, true);
         effects.push(Effect::ClearWeb);
         effects
@@ -361,6 +362,7 @@ impl State {
         self.rows_rev += 1;
         self.writing.drafts = false;
         self.writing.reply_request = None;
+        self.writing.forwarding = None;
         self.reader = None;
         self.pane = Pane::List;
         self.mode = Mode::Normal;
@@ -465,16 +467,10 @@ impl State {
             }
             return;
         }
-        let Some(db) = &self.db else { return };
-        let Ok(total) = db.count_threads(self.mailbox.scope()) else {
-            self.notice = Some("could not read the mailbox".into());
-            return;
-        };
         let was_visible = self.selection_visible();
-        self.total = total as usize;
-        let start = self.win.base.min(self.total.saturating_sub(1));
-        let limit = (self.win.rows.len() as u32).max(PAGE);
-        self.load_window(start, limit);
+        if !self.refresh_inbox_window() {
+            return;
+        }
         if self.unread_ids.is_some() {
             self.load_unread_sync();
         } else {
@@ -577,8 +573,30 @@ impl State {
         self.dirty = true;
     }
 
-    /// Re-reads just these threads and moves, updates or removes their rows. True when a
-    /// loaded row, the count or the unread set changed.
+    fn refresh_inbox_window(&mut self) -> bool {
+        let Some(db) = &self.db else { return false };
+        let anchor = self
+            .win
+            .rows
+            .first()
+            .filter(|_| self.win.base > 0)
+            .map(ThreadSummary::cursor);
+        let limit = (self.win.rows.len() as u32).max(PAGE);
+        let Ok((total, base, rows)) =
+            db.thread_window(self.mailbox.scope(), anchor.as_ref(), limit)
+        else {
+            self.notice = Some("could not read the mailbox".into());
+            return false;
+        };
+        self.total = total as usize;
+        self.win.base = base as usize;
+        self.win.rows = rows;
+        self.rows_rev += 1;
+        self.dirty = true;
+        true
+    }
+
+    /// Update hinted unread and marked IDs and reconcile the listing window.
     pub fn patch_rows(&mut self, ids: &[String]) -> bool {
         let Some(db) = &self.db else { return false };
         if self.unread_ids.is_none() {
@@ -641,7 +659,8 @@ impl State {
         let idset: HashSet<&str> = ids.iter().map(String::as_str).collect();
         let fresh_by_id: HashMap<&str, &ThreadSummary> =
             fresh.iter().map(|t| (t.id.as_str(), t)).collect();
-        let at_end = self.win.end() >= self.total;
+        let below = self.total.saturating_sub(self.win.end());
+        let at_end = below == 0;
         let before = self.win.rows.len();
         let mut stale = Vec::new();
         self.win.rows.retain(|r| {
@@ -693,7 +712,12 @@ impl State {
             self.win.base = rank as usize;
             changed = true;
         }
-        if changed {
+        // A later commit can change the total without a corresponding
+        // change to this window or the rank above it. In that case the
+        // hint alone cannot tell us which loaded row disappeared.
+        if self.total.checked_sub(self.win.end()) != Some(below) && self.refresh_inbox_window() {
+            changed = true;
+        } else if changed {
             self.rows_rev += 1;
             self.dirty = true;
         }
@@ -896,6 +920,7 @@ impl State {
         let Some(r) = &self.reader else { return vec![] };
         let id = r.detail.summary.id.clone();
         let Ok(Some(detail)) = self.thread_detail(&id) else {
+            self.attachments = None;
             self.reader = None;
             self.pane = Pane::List;
             self.engine.reset();
@@ -1941,6 +1966,7 @@ impl State {
             return self.toggle_help(repeat);
         }
         self.writing.reply_request = None;
+        self.writing.forwarding = None;
         self.notice = None;
         self.web.link_status = None;
         if repeat && is_destructive(action) {
@@ -1971,6 +1997,12 @@ impl State {
                 }
                 None => vec![],
             },
+            Action::Attachments if reader => {
+                if !repeat {
+                    self.open_attachments();
+                }
+                vec![]
+            }
             Action::LinkHints if reader => self.start_hints(),
             Action::ScrollDown if reader => vec![Effect::ScrollReaderBy(n as f32 * LINE_STEP)],
             Action::ScrollUp if reader => vec![Effect::ScrollReaderBy(-(n as f32) * LINE_STEP)],
@@ -2120,6 +2152,7 @@ impl State {
     /// A click on a row: opens that thread in either pane.
     pub fn click_thread(&mut self, id: &str) -> Vec<Effect> {
         if self.account.blocks_mail()
+            || self.attachments.is_some()
             || self.listing_index_of(id).is_none()
             || self.palette.is_some()
         {
@@ -2127,6 +2160,7 @@ impl State {
         }
         self.cancel_search_prompt();
         self.writing.reply_request = None;
+        self.writing.forwarding = None;
         self.notice = None;
         let mut fx = self.close_composer();
         if self.writing.editor.is_none() {
@@ -2167,6 +2201,10 @@ impl State {
                 vec![]
             };
             return (!key.mods().cmd, effects);
+        }
+        if self.attachments.is_some() {
+            self.attachment_key(key, repeat);
+            return (!key.mods().cmd, vec![]);
         }
         if self.settings_panel.is_some() {
             return (true, self.settings_key(key, repeat));
@@ -2385,6 +2423,7 @@ pub fn is_destructive(a: Action) -> bool {
             | Action::Undo
             | Action::Redo
             | Action::Send
+            | Action::AttachFiles
             | Action::Discard
     )
 }

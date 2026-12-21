@@ -51,6 +51,7 @@ pub struct Composer {
     pub focused: Option<Field>,
     last_field: Field,
     changed: bool,
+    pub(crate) loading_files: Option<std::sync::Arc<()>>,
     pub save_at: Option<u64>,
     pub held: bool,
 }
@@ -81,6 +82,7 @@ impl Composer {
             focused: None,
             last_field: first,
             changed: fresh,
+            loading_files: None,
             save_at: None,
             held: false,
         }
@@ -142,6 +144,7 @@ pub struct Writing {
     sent_drafts: HashMap<SendId, Draft>,
     cancelling: Option<SendId>,
     awaiting_queue: Option<SendId>,
+    pub(crate) forwarding: Option<std::sync::Arc<()>>,
     pub(crate) reply_request: Option<(Action, String, String)>,
 }
 
@@ -155,7 +158,12 @@ impl Writing {
 }
 
 impl State {
-    fn begin_composer(&mut self, draft: Draft, field: Field, fresh: bool) -> Vec<Effect> {
+    pub(crate) fn begin_composer(
+        &mut self,
+        draft: Draft,
+        field: Field,
+        fresh: bool,
+    ) -> Vec<Effect> {
         if !self
             .account
             .allows_editing(self.mailbox_core(self.writing.owner.as_deref()))
@@ -163,7 +171,7 @@ impl State {
             self.notice = Some("Reconnect Gmail to edit drafts".into());
             return vec![];
         }
-        if !self.save_composer() {
+        if self.waiting_for_files() || !self.save_composer() {
             return vec![];
         }
         self.writing.editor = Some(Composer::new(draft, field, fresh));
@@ -295,7 +303,14 @@ impl State {
             return vec![];
         }
         let result = if action == Action::Forward {
-            Ok(Draft::forward(&message))
+            let draft = Draft::forward(&message);
+            if let Some(body) = message.body
+                && !body.attachment_names.is_empty()
+            {
+                self.forward_with_files(owner, message.id, body.attachment_names, draft);
+                return vec![];
+            }
+            Ok(draft)
         } else {
             db.get_raw(&message.id).and_then(|raw| {
                 let raw = raw.ok_or_else(|| {
@@ -418,7 +433,7 @@ impl State {
     }
 
     pub fn close_composer(&mut self) -> Vec<Effect> {
-        if !self.save_composer() {
+        if self.waiting_for_files() || !self.save_composer() {
             return vec![];
         }
         self.finish_composer()
@@ -441,7 +456,7 @@ impl State {
     }
 
     pub fn send_composer(&mut self) -> Vec<Effect> {
-        if self.writing.decision.is_some() {
+        if self.writing.decision.is_some() || self.waiting_for_files() {
             return vec![];
         }
         let Some(editor) = &self.writing.editor else {
@@ -473,7 +488,7 @@ impl State {
         };
         // Account-less fixture cores use Gmail's account discovery at dispatch.
         let from = Mailbox::from(account.as_deref().unwrap_or("me@rune-mail.local"));
-        if let Err(e) = draft.mime(&from) {
+        if let Err(e) = draft.validate(&from) {
             self.notice = Some(format!("Could not send: {e}"));
             return vec![];
         }
@@ -668,7 +683,7 @@ impl State {
     }
 
     fn open_drafts(&mut self) -> Vec<Effect> {
-        if !self.save_composer() {
+        if self.waiting_for_files() || !self.save_composer() {
             return vec![];
         }
         let mut effects = self.leave_search(false);
@@ -840,7 +855,7 @@ impl State {
             Action::Help | Action::CommandLine | Action::Confirm | Action::Palette => return None,
             Action::GoDrafts => self.show_drafts(),
             Action::SaveDraft if editor.is_some() => {
-                if self.save_composer() {
+                if !self.waiting_for_files() && self.save_composer() {
                     self.notice = Some("Draft saved".into());
                 }
                 vec![]
@@ -853,6 +868,10 @@ impl State {
             }
             Action::CloseComposer | Action::BackToList if editor.is_some() => self.close_composer(),
             Action::ExitMode if self.mode == Mode::Command => return None,
+            Action::AttachFiles if editor.is_some() => {
+                self.pick_files();
+                vec![]
+            }
             Action::Send if editor.is_some() => self.send_composer(),
             Action::Trash | Action::Discard => self.ask_discard(),
             Action::Undo if editor.is_none() => return None,

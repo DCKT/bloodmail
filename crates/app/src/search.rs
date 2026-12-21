@@ -160,6 +160,7 @@ impl State {
         self.search.running = false;
         self.search.refresh_pending = false;
         self.writing.reply_request = None;
+        self.writing.forwarding = None;
         let origin = if let Some(old) = self.search.results.take() {
             old.origin
         } else {
@@ -508,6 +509,7 @@ impl State {
         self.visual = None;
         self.picker = None;
         self.writing.reply_request = None;
+        self.writing.forwarding = None;
         self.mode = Mode::Normal;
         self.engine.reset();
         self.search.running = false;

@@ -180,6 +180,34 @@ impl Store {
         }
     }
 
+    /// Read the total, start rank and a bounded page in one WAL snapshot.
+    /// A missing anchor pins the page to the newest mail. Near the end,
+    /// fill from above so deleting the last page still leaves a neighbour.
+    pub fn thread_window(
+        &self,
+        scope: ThreadScope<'_>,
+        anchor: Option<&Cursor>,
+        limit: u32,
+    ) -> Result<(u64, u64, Vec<ThreadSummary>)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let total = self.count_threads(scope)?;
+        let start = match anchor {
+            Some(first) => self
+                .thread_rank(scope, first)?
+                .min(total.saturating_sub(u64::from(limit))),
+            None => 0,
+        };
+        let after = if start == 0 {
+            None
+        } else if start <= total / 2 {
+            cursor_at(&tx, scope.into(), start - 1, "DESC")?
+        } else {
+            cursor_at(&tx, scope.into(), total - start, "ASC")?
+        };
+        let rows = self.list_threads(scope, limit, after.as_ref())?;
+        Ok((total, start, rows))
+    }
+
     /// The page above a cursor, returned in newest-first listing order.
     pub fn list_threads_before<'a>(
         &self,

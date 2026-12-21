@@ -1136,3 +1136,70 @@ fn mail_settings_cancel_save_and_reset_without_opening_mail() {
     assert_eq!(saved.send_undo_seconds, 25);
     assert_eq!(saved.cache_days, 120);
 }
+
+#[test]
+fn attachment_picker_pages_and_returns_to_the_same_reader() {
+    let run = Run::new(4);
+    let mut raw =
+        String::from("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n");
+    for i in 0..9 {
+        raw.push_str(&format!(
+            "--test\r\nContent-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=file{i}.bin\r\n\r\n{i}\r\n"
+        ));
+    }
+    raw.push_str("--test--\r\n");
+    let parsed = mail_core::mime::parse_raw(raw.as_bytes()).unwrap();
+    Store::open(&run.db)
+        .unwrap()
+        .set_body("t00000-2", &parsed, raw.as_bytes())
+        .unwrap();
+    let trees = run.play_preset(
+        "attachments",
+        &["picker", "last", "reader", "keyboard"],
+        "preset='gmail'",
+    );
+    for tree in &trees {
+        assert_eq!(tree.text("reader-subject"), run.subject("t00000"));
+        assert!(tree.has("attachments"));
+    }
+    assert!(trees[0].has("attachment-7"));
+    assert!(!trees[0].has("attachment-8"));
+    assert!(trees[1].has("attachment-8"));
+    assert!(!trees[2].has("attachment-dialog"));
+    assert!(trees[3].has("attachment-0"));
+}
+
+#[test]
+fn forwarding_removes_only_the_selected_file_and_preserves_the_rest_on_restart() {
+    let run = Run::new(4);
+    let raw = b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n\
+        --test\r\nContent-Type: text/plain\r\n\r\nForward this\r\n\
+        --test\r\nContent-Type: application/octet-stream\r\n\
+        Content-Disposition: attachment; filename=report.bin\r\n\r\none\r\n\
+        --test\r\nContent-Type: application/octet-stream\r\n\
+        Content-Disposition: attachment; filename=report.bin\r\n\r\ntwo\r\n--test--\r\n";
+    Store::open(&run.db)
+        .unwrap()
+        .set_body("t00000-2", &mail_core::mime::parse_raw(raw).unwrap(), raw)
+        .unwrap();
+    let trees = run.play("compose-files", &["forward", "removed"]);
+    assert!(
+        trees[0].has("compose-attach"),
+        "{}",
+        trees[0].text("status-notice")
+    );
+    assert_eq!(trees[0].text("compose-file-1"), "report.bin");
+    assert!(!trees[1].has("compose-file-1"));
+    let drafts = Store::open_readonly(&run.db)
+        .unwrap()
+        .list_drafts()
+        .unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].attachments.len(), 1);
+    assert_eq!(drafts[0].attachments[0].bytes(), b"two");
+    assert!(drafts[0].body.contains("Forward this"));
+    let trees = run.play("drafts", &["drafts", "reopened"]);
+    assert_eq!(trees[1].text("compose-file-0"), "report.bin");
+    assert!(!trees[1].has("compose-file-1"));
+}

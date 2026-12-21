@@ -168,6 +168,7 @@ impl Panel {
 impl State {
     pub(crate) fn mailbox_idle(&self) -> bool {
         self.mode == Mode::Normal
+            && self.attachments.is_none()
             && self.settings_panel.is_none()
             && !self.help
             && !self.account.blocks_mail()

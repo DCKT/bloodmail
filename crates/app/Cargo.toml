@@ -21,6 +21,7 @@ path = "src/bin/make-fixture.rs"
 tooling = ["rune/tooling"]
 
 [dependencies]
+libc = "0.2"
 rune = { git = "https://github.com/anomalyco/rune", rev = "adbf9107d950adb48d37ef40153ec8e918a2b6fa" }
 mail-core = { path = "../mail-core" }
 keymap = { path = "../keymap" }

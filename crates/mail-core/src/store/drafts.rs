@@ -373,7 +373,8 @@ impl Store {
     pub(crate) fn remote_versions(&self) -> Result<HashMap<String, String>> {
         let mut st = self
             .conn
-            .prepare("SELECT remote_id,remote_message FROM drafts WHERE remote_id IS NOT NULL")?;
+            .prepare("SELECT remote_id, CASE WHEN state='clean' AND json_type(content,'$.attachments') IS NULL
+                      THEN '' ELSE remote_message END FROM drafts WHERE remote_id IS NOT NULL")?;
         Ok(st
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)

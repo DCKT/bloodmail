@@ -489,3 +489,6 @@ async fn missing_draft_delete_and_truncated_accepted_send_complete() {
     assert!(h.shutdown_wait(TIMEOUT));
     assert_eq!(f.calls("POST", "messages/send").await.len(), 1);
 }
+
+#[path = "drafts/attachments.rs"]
+mod attachments;

@@ -103,6 +103,7 @@ dependencies = [
  "dispatch2",
  "html",
  "keymap",
+ "libc",
  "mail-core",
  "objc2",
  "objc2-app-kit",

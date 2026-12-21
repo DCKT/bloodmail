@@ -94,9 +94,11 @@ Most used bindings (full table in [docs/DESIGN.md](docs/DESIGN.md#default-bindin
 |---|---|---|
 | Next / previous thread | `j` / `k` | `j` / `k` |
 | Open / back | `l` or `Enter` / `h` or `q` | `o` or `Enter` / `u` |
+| Attachments in the reader | `A` | `A` |
 | Archive / trash | `a` / `dd` | `e` / `#` |
 | Reply / reply all / forward | `r` / `R` / `F` | `r` / `a` / `f` |
 | Compose / search | `c` / `/` | `c` / `/` |
+| Attach files in the composer | `⇧⌘A` | `⇧⌘A` |
 | Open Drafts | `gd` | `gd` |
 | Send | `⌘↩` or `:wq` | `⌘↩` |
 | Undo | `u` | `z` |
@@ -104,6 +106,10 @@ Most used bindings (full table in [docs/DESIGN.md](docs/DESIGN.md#default-bindin
 | All Mail / choose a label | `ga` / `gl` | `ga` / `gl` |
 | Command line / palette | `:` / `⌘K` | `⌘K` |
 | Help | `?` | `?` |
+
+In an open thread, press `A` or click the attachment count. Select a cached file with `j` / `k` or the arrow keys. Press Enter or Space to preview a PDF, PNG, JPEG or UTF-8 text file with Quick Look. Press `s` to save to Downloads and Esc to return to the thread. [Received attachments](crates/app/README.md#received-attachments) work offline.
+
+In the composer, use **Attach files…** or `⇧⌘A` to add up to 100 files totaling 20 MiB. The draft keeps a copy of each file. Click **Remove** or use `⌘K` and search for **Remove file**. Forwarding includes the selected message’s visible attachments. Replies start without files.
 
 Press `⌘K` to find a view, label or command. Use the arrow keys to select a suggestion, Enter to confirm and Escape to cancel. Choose **Trash** or **Spam** to browse those folders. In Vim, `:view Trash` opens Trash and `:trash` moves the selected mail there.
 
@@ -177,4 +183,4 @@ rust-toolchain.toml   Rust 1.99.1, pinned to match Rune
 
 ## Roadmap
 
-The [roadmap](docs/ROADMAP.md) covers the alpha, known limits and the next milestone for received attachments.
+The [roadmap](docs/ROADMAP.md) covers the alpha, known limits and the attachment milestone.

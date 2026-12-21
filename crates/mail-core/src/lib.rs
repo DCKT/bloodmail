@@ -1,6 +1,8 @@
 //! rune-mail core: Gmail client, SQLite store and sync. No UI.
 
 pub mod actor;
+pub mod attachment;
+pub use attachment::Attachment;
 pub mod auth;
 pub mod error;
 pub mod gmail;

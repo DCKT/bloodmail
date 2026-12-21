@@ -664,3 +664,40 @@ fn counted_picker_starts_at_the_selected_id_when_new_mail_arrives() {
     press(&mut s, "400t");
     assert_eq!(s.picker.unwrap().targets[0], original);
 }
+
+#[test]
+fn older_hint_observes_committed_archive_before_its_own_event() {
+    for threads in [5, 250] {
+        let f = fixture_db(threads);
+        let mut s = offline(&f);
+        press(&mut s, "3j");
+        let mut writer = Store::open(&f.path).unwrap();
+        writer
+            .apply_ops(
+                1,
+                &[mail_core::Op::Read {
+                    thread: "t00000".into(),
+                }],
+            )
+            .unwrap();
+        writer
+            .apply_ops(
+                2,
+                &[mail_core::Op::Archive {
+                    thread: "t00003".into(),
+                }],
+            )
+            .unwrap();
+
+        // The archive committed before the UI drained the earlier read notification.
+        s.patch_rows(&["t00000".into()]);
+        assert_eq!(s.total, threads - 1);
+        assert_eq!(s.selected.as_deref(), Some("t00004"));
+        assert!(s.win.pos_of("t00003").is_none());
+        press(&mut s, "k");
+        assert_eq!(s.selected.as_deref(), Some("t00002"));
+        s.patch_rows(&["t00003".into()]);
+        assert_eq!(s.selected.as_deref(), Some("t00002"));
+        assert_eq!(s.selected_index(), Some(2));
+    }
+}

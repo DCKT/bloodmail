@@ -93,7 +93,7 @@ let undone: GroupId = core.undo(group);
 - The writer records a send or draft-create attempt before dispatch. A never-started send resumes across restart even when overdue. Connection failures before transmission, rate limits and definitive HTTP 503 rejections can retry. A 401 still refreshes the access token. `Sent { id, thread }` follows delivery, with an empty thread ID when a 2xx response body cannot be decoded. A definitive permanent failure restores the draft and reports `SendFailed { id, reason }`.
 - An interrupted send, read timeout or ambiguous server response triggers a Sent lookup with the stable Internet Message-ID from `SendId::message_id()`. A positive match completes the send. Without a match, the snapshot stays in the outbox with `OutboxStatus::Uncertain`, and `SendFailed` gives the reason. A held snapshot has no automatic resend or draft upload. A missing search result can reflect indexing delay or an unavailable lookup. Check Gmail's Sent folder or search for `rfc822msgid:<message-id>` before deciding whether to resend. [Gmail messages.list reference](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list)
 - A draft create with an interrupted request or missing response body is held locally with a `draft_failure` reason, so autosave cannot issue another create. Check Gmail Drafts for the remote copy. After checking Gmail, use `recover_uncertain_draft` with the local draft ID to keep the snapshot editable without scheduling an upload, or `dismiss_uncertain_draft` to remove only the local held snapshot. Editing or sending a recovered snapshot is an explicit new operation.
-- Plain-text editing can discard rich formatting or attachments from imported drafts. Mailbox addresses must be ASCII. Schema v6 records future attempts. Older queued rows lack an attempt marker. A crash between recording an attempt and making the request can also produce a held snapshot, and a remote draft created just before a lost response may appear separately when Gmail drafts sync.
+- Plain-text editing can discard rich formatting. Imported inline assets are ordinary files when resending. Mailbox addresses must be ASCII. Schema v6 records future attempts. Older queued rows lack an attempt marker. A crash between recording an attempt and making the request can also produce a held snapshot, and a remote draft created just before a lost response may appear separately when Gmail drafts sync.
 
 The app can use `actor::LocalDraftWriter` in offline mode. It owns the write connection and queues
 draft edits on the same store thread mechanism as the online core. It does not construct a Gmail
@@ -157,6 +157,10 @@ count. An Inbox folder uses the existing indexed Inbox membership, which sync an
 operations maintain. `ThreadScope::AllMail` includes threads with at least one message outside
 spam, trash and drafts.
 
+`Store::thread_window` returns the count, starting rank and rows from a single
+SQLite snapshot. Pass no anchor for the first page. With an anchor, the page
+starts at its current rank, moving up to fill the page near the end.
+
 Use `mailbox_index` on a background read-only connection to get ordered thread cursors
 and unread flags for a view. The app uses that snapshot for non-Inbox views and re-reads
 touched IDs after commits. Window rows are loaded by ID without reading bodies. A snapshot
@@ -171,3 +175,27 @@ account's refresh token and keeps its cache and queues on disk.
 `rmail` uses the database named by `RUNE_MAIL_DB` or the default `mail.db`.
 Login verifies the owner before changing credentials. To use the CLI with
 another account, give it that account's database path.
+
+## Reading cached attachments
+
+Use `Store::get_raw` on a read-only connection for the message's mailbox.
+`mime::attachment_bytes(raw, ordinal, expected_name)` uses the zero-based
+position in `ParsedMessage::attachment_names`, including duplicate names.
+The parser excludes referenced inline content IDs and labels forwarded mail
+with the nested subject and an .eml extension. Missing parts, mismatched names
+and invalid transfer encodings yield None.
+
+## Sending files
+
+`Draft::attachments` contains immutable `Attachment` snapshots shared across
+clones. Existing JSON draft and outbox records deserialize with an empty list.
+New records store file bytes as base64 alongside the draft. Clean remote drafts
+cached before file support are fetched again on the next draft sync. A malformed
+or oversized import is rejected as a whole and retried on later sync.
+
+Call `Draft::validate` for header and attachment checks before queuing. The
+worker builds multipart/mixed only when files are present. It encodes each
+filename using RFC 2231 and each body as wrapped base64. The MIME boundary
+uses the stable send ID. The limits are 100 files and 20 MiB total before
+encoding. `mime::forward_attachments` checks the complete visible filename
+list before decoding the original raw message.

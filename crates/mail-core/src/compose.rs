@@ -70,6 +70,8 @@ pub struct Draft {
     pub bcc: Vec<Mailbox>,
     pub subject: String,
     pub body: String,
+    #[serde(default)]
+    pub attachments: Vec<crate::Attachment>,
     /// Unix milliseconds.
     pub updated_at: i64,
     pub in_reply_to: Option<String>,
@@ -87,6 +89,7 @@ impl Default for Draft {
             bcc: vec![],
             subject: String::new(),
             body: String::new(),
+            attachments: vec![],
             updated_at: Utc::now().timestamp_millis(),
             in_reply_to: None,
             references: vec![],
@@ -213,6 +216,19 @@ impl Draft {
             .parse(raw)
             .ok_or_else(|| Error::Decode("invalid remote draft".into()))?;
         Ok(Self {
+            attachments: crate::attachment::decode(msg.attachments().map(|part| {
+                let name = part
+                    .attachment_name()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| {
+                        if part.nested().is_some() {
+                            "message.eml".into()
+                        } else {
+                            "attachment".into()
+                        }
+                    });
+                (name, part)
+            }))?,
             to: addresses(msg.to()),
             cc: addresses(msg.cc()),
             bcc: addresses(msg.bcc()),
@@ -310,7 +326,13 @@ impl Draft {
         self.render(from, rand::random(), Utc::now().timestamp_millis())
     }
 
-    pub(crate) fn render(&self, from: &Mailbox, id: u128, at: i64) -> Result<String> {
+    /// Validate the small headers without encoding file bytes on the UI thread.
+    pub fn validate(&self, from: &Mailbox) -> Result<()> {
+        self.headers(from, 0, 0).map(|_| ())
+    }
+
+    fn headers(&self, from: &Mailbox, id: u128, at: i64) -> Result<String> {
+        crate::attachment::validate(&self.attachments)?;
         let date = chrono::DateTime::from_timestamp_millis(at)
             .ok_or_else(|| Error::Decode("invalid date".into()))?
             .to_rfc2822();
@@ -350,8 +372,29 @@ impl Draft {
         if out.lines().any(|l| l.len() > 998) {
             return Err(Error::Decode("header too long".into()));
         }
-        out.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n");
+        out.push_str("MIME-Version: 1.0\r\n");
+        Ok(out)
+    }
+
+    pub(crate) fn render(&self, from: &Mailbox, id: u128, at: i64) -> Result<String> {
+        let mut out = self.headers(from, id, at)?;
+        // '=' is escaped in quoted-printable content. This delimiter cannot
+        // appear in a text or base64 part and stays stable on retry.
+        let boundary = format!("=_rune_{id:032x}");
+        if !self.attachments.is_empty() {
+            out.push_str(&format!(
+                "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n"
+            ));
+        }
+        out.push_str("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n");
         out.push_str(&quoted_printable(&self.body));
+        if !self.attachments.is_empty() {
+            for file in &self.attachments {
+                out.push_str(&format!("--{boundary}\r\n"));
+                file.write_part(&mut out);
+            }
+            out.push_str(&format!("--{boundary}--\r\n"));
+        }
         Ok(out)
     }
 }
@@ -360,6 +403,32 @@ impl Draft {
 mod tests {
     use super::*;
     use crate::store::Body;
+
+    #[test]
+    fn attachment_round_trip_in_drafts_and_mime() {
+        let from = Mailbox::from("a@example.com");
+        let mut d = Draft::new();
+        let mut json = serde_json::to_value(&d).unwrap();
+        json.as_object_mut().unwrap().remove("attachments");
+        assert_eq!(serde_json::from_value::<Draft>(json).unwrap(), d);
+        d.attachments = vec![
+            crate::Attachment::new("café \"测试\".pdf", (0..=255).collect()).unwrap(),
+            crate::Attachment::new("blank.txt", vec![]).unwrap(),
+            crate::Attachment::new("../a\r\nBcc: other", vec![2, 3]).unwrap(),
+        ];
+        for body in ["", "hello"] {
+            d.body = body.into();
+            let raw = d.render(&from, 77, 0).unwrap();
+            assert_eq!(raw, d.render(&from, 77, 0).unwrap());
+            assert!(!raw.contains("\r\nBcc:"));
+            let restored = Draft::remote(raw.as_bytes(), "thread".into()).unwrap();
+            assert_eq!(restored.attachments, d.attachments);
+            assert_eq!(restored.body.trim_end(), d.body);
+            let restored: Draft =
+                serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+            assert_eq!(restored, d);
+        }
+    }
 
     #[test]
     fn golden_reply() {

@@ -45,12 +45,14 @@ fn available_in(action: Action, mode: Mode, ctx: Context) -> bool {
         ExitMode => mode != Mode::Normal,
         Help | Palette => true,
         GoDrafts => true,
-        CloseComposer | Discard | SaveDraft | Send | EnterInsert => ctx == Context::Composer,
+        CloseComposer | Discard | SaveDraft | Send | AttachFiles | EnterInsert => {
+            ctx == Context::Composer
+        }
         OpenThread | MoveDown | MoveUp | MarkThread => ctx == Context::List,
         VisualSelect => ctx == Context::List && mode == Mode::Normal,
         BackToList => ctx != Context::List,
         NextThread | PrevThread | NextMessage | PrevMessage | ToggleMessage | ExpandAll
-        | CollapseAll | ScrollDown | ScrollUp | LinkHints => ctx == Context::Reader,
+        | CollapseAll | ScrollDown | ScrollUp | LinkHints | Attachments => ctx == Context::Reader,
         _ => ctx != Context::Composer,
     }
 }

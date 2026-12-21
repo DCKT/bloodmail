@@ -38,6 +38,7 @@ o = "open_thread"
 x = "mark_thread"
 
 [normal.reader]
+A = "attachments"
 j = "next_thread"
 k = "prev_thread"
 "<Space>" = "page_down"
@@ -52,6 +53,7 @@ u = "back_to_list"
 F = "link_hints"
 
 [normal.composer]
+"<D-S-a>" = "attach_files"
 "<D-CR>" = "send"
 
 [insert.global]
@@ -59,6 +61,7 @@ F = "link_hints"
 "<D-k>" = "palette"
 
 [insert.composer]
+"<D-S-a>" = "attach_files"
 "<Esc>" = "close_composer"
 "<D-CR>" = "send"
 

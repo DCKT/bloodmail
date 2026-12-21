@@ -19,6 +19,7 @@ pub enum Source {
 pub enum Target {
     View(MailboxView),
     Action(Action),
+    RemoveFile(usize),
     Preset(Preset),
     SignIn,
     Accounts,
@@ -77,6 +78,7 @@ const EDITOR_COMMANDS: &[(&str, Action)] = &[
     ("Send draft", Action::Send),
     ("Discard draft", Action::Discard),
     ("Close composer", Action::CloseComposer),
+    ("Attach files", Action::AttachFiles),
 ];
 
 impl State {
@@ -285,6 +287,19 @@ impl State {
                 for &(title, action) in EDITOR_COMMANDS {
                     add(title, "Command", &[], Target::Action(action));
                 }
+                if let Some(editor) = &self.writing.editor
+                    && !editor.held
+                    && editor.loading_files.is_none()
+                {
+                    for (i, file) in editor.draft.attachments.iter().enumerate() {
+                        add(
+                            &format!("Remove file {} · {}", i + 1, file.name()),
+                            &format!("{} bytes", file.bytes().len()),
+                            &[],
+                            Target::RemoveFile(i),
+                        );
+                    }
+                }
             }
             if open {
                 if self.account.can_choose() && self.writing.can_change_account() {
@@ -424,6 +439,10 @@ impl State {
         match target {
             Target::View(view) => self.show_mailbox(view),
             Target::Action(action) => self.apply_action(action, 1, false),
+            Target::RemoveFile(index) => {
+                self.remove_file(index);
+                vec![]
+            }
             Target::SignIn => self.begin_sign_in(),
             Target::Accounts => self.open_accounts(),
             Target::AddAccount => self.add_account(),

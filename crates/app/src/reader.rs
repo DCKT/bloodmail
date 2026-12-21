@@ -133,6 +133,7 @@ pub fn pane(s: &State, t: &Theme, dark: bool) -> El {
                     .font(type_::LABEL)
                     .color(t.text_secondary),
                 )
+                .children(crate::attachments::button(r, t))
                 .children(crate::unified::split(&sum.id).0.map(|owner| {
                     text(owner.to_owned())
                         .key("reader-account")
@@ -270,9 +271,17 @@ fn message_card(
             );
             if !b.attachment_names.is_empty() {
                 card = card.child(
-                    text(format!("Attachments: {}", b.attachment_names.join(", ")))
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
+                    text(format!(
+                        "Attachments: {}",
+                        b.attachment_names
+                            .iter()
+                            .map(|name| crate::attachments::safe_name(name))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .truncate(),
                 );
             }
         }

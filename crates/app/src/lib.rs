@@ -3,9 +3,11 @@
 
 pub mod account;
 mod account_catalog;
+mod attachments;
 pub mod boot;
 pub mod build;
 pub mod compose;
+mod compose_files;
 mod compose_view;
 pub mod dates;
 #[cfg(any(debug_assertions, feature = "tooling"))]

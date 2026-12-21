@@ -971,3 +971,38 @@ fn inbox_slots_preserve_viewport_and_reveal_a_moved_visible_selection() {
     assert!(!effects.contains(&Effect::ScrollList("t00055".into())));
     assert_eq!(sel(&s), "t00055");
 }
+
+#[test]
+fn delayed_hint_keeps_last_page_selection_inside_the_inbox() {
+    let f = fx(1200);
+    let mut s = state(&f);
+    press(&mut s, "G");
+    assert_eq!(s.win.base, 1100);
+    rewrite(&f.path, "t01199", |m| m.labels.retain(|l| l != "INBOX"));
+    // An earlier event reaches the UI after the archive committed.
+    changed(&mut s, &["t00000"]);
+    assert_eq!(s.total, 1199);
+    assert_eq!(s.win.end(), s.total);
+    assert_eq!(sel(&s), "t01198");
+    press(&mut s, "k");
+    assert_eq!(sel(&s), "t01197");
+    changed(&mut s, &["t01199"]);
+    assert_eq!(sel(&s), "t01197");
+    assert_eq!(s.selected_index(), Some(1197));
+}
+
+#[test]
+fn delayed_hint_preserves_a_surviving_selection_when_the_first_loaded_row_leaves() {
+    let f = fx(600);
+    let mut s = state(&f);
+    press(&mut s, "350j");
+    assert_eq!(s.win.base, 300);
+    rewrite(&f.path, "t00300", |m| m.labels.retain(|l| l != "INBOX"));
+    changed(&mut s, &["t00000"]);
+    assert_eq!(s.total, 599);
+    assert_eq!(sel(&s), "t00350");
+    assert_eq!(s.selected_index(), Some(349));
+    assert_eq!(s.win.get(300).unwrap().id, "t00301");
+    changed(&mut s, &["t00300"]);
+    assert_eq!(s.selected_index(), Some(349));
+}

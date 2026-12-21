@@ -2,9 +2,11 @@
 
 The user reported successful testing on 2026-12-21 and approved the daily-driver alpha baseline. Keep the [real-inbox checklist](M1-check.md) for future release checks. Historical reports in [handoffs](agents/handoffs) describe verification at the time of each change.
 
-## Next milestone
+## Current milestone
 
-M7 starts with viewing and saving received attachments from cached messages. Sending attachments follows separately.
+[M7A](M7.md) adds preview and save for received attachments in the reader. See the [handoff](agents/handoffs/m7a.md). Quick Look presentation and Downloads permissions still need a manual macOS check.
+
+[M7B](M7.md) adds file selection, removal, forwarding and sending. The [handoff](agents/handoffs/m7b.md) covers the 20 MiB limit and migration of older drafts. Verify the native file picker and a test delivery on macOS.
 
 ## Alpha
 
@@ -12,7 +14,7 @@ M7 starts with viewing and saving received attachments from cached messages. Sen
 |---|---|
 | M0 | Rune, HTML rendering, Gmail and keyboard spikes |
 | [M1](M1.md) | Mailbox, thread reader, sanitized HTML and live sync |
-| [M2](M2.md) | Mail actions, selection, labels and undo |
+| [M2](M2.md) | Mail actions, selection, labels, undo and [archive navigation fix](agents/handoffs/archive-navigation.md) |
 | [M3](M3.md) | Plain-text composer, drafts, outbox and delayed send |
 | [M4](M4.md) | Local and online search, mailbox views and command palette |
 | [M5](M5.md) | Keyboard presets, help, account lifecycle, settings, performance and macOS bundle |
@@ -29,7 +31,7 @@ Saved searches, Vim motions in the composer, rich-text compose, signatures, snoo
 - Cold launches and first jumps can exceed the design budgets under load. See the [M5 review](M5.md#slice-d-review-2026-12-21).
 - M0: the S2 measuring script `target/app/spike-html/rerun.sh` was generated into a build folder and deleted while freeing disk; S2 is decided (C), recreate it from `crates/spike-html/SPIKE.md` only to re-measure.
 - M2: undo window is 60 s, the toast shows 8 s.
-- M3: plain text only (editing an imported rich draft can drop formatting or attachments); ASCII addresses only; interrupted sends or draft creates can require manual resolution. Older rows lack attempt markers.
+- M3: plain text only (imported drafts can lose formatting and inline assets become ordinary files); ASCII addresses only; interrupted sends or draft creates can require manual resolution. Older rows lack attempt markers.
 
 ## Open questions
 

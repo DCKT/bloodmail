@@ -614,6 +614,7 @@ impl State {
 
     fn prepare_account_change(&mut self, phase: Phase) {
         self.writing.reply_request = None;
+        self.writing.forwarding = None;
         self.account.advance(phase);
         self.engine.reset();
         self.dirty = true;
@@ -973,6 +974,7 @@ impl State {
         self.visual = None;
         self.picker = None;
         self.palette = None;
+        self.attachments = None;
         self.help = false;
         self.unread_ids = None;
         self.unread_touched.clear();
