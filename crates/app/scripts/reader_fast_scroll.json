@@ -1,0 +1,7 @@
+[
+ {"t": 0.1, "type": "type", "text": "2j", "every": 0.02},
+ {"t": 0.24, "type": "type", "text": "l", "every": 0.02},
+ {"t": 0.84, "type": "mark", "name": "top"},
+ {"t": 0.94, "type": "type", "text": "jjjjjjjjjjjjjjjjjjjj", "every": 0.005},
+ {"t": 1.8, "type": "mark", "name": "after-20j"}
+]

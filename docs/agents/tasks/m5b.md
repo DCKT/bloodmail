@@ -1,0 +1,5 @@
+# M5 B — first run and account lifecycle
+
+Read AGENTS.md, docs/ROADMAP.md, docs/DESIGN.md, docs/M5.md, the M5A handoff, app and mail-core READMEs and existing auth, CLI and startup code. Implement section B. Own crates/app, minimal mail-core auth and store helpers if needed, Cargo.lock if required, affected crate READMEs and docs/agents/handoffs/m5b.md. Reuse existing dependencies and OAuth flow. Preserve the CLI and schema.
+
+Use injected fake auth, browser and credential boundaries in tests. No real account, Keychain, browser launch or user data during development. Follow all AGENTS.md constraints with target/cx, scratch TMPDIR and offline fixtures. Exercise first run, cancellation, stale completions, failure/retry, account mismatch, no data loss, sign-out confirmation and reconnect, and offline isolation. Include reducer and windowless tests. Verify formatting, workspace Clippy with warnings denied, app and relevant mail-core tests. Reviewer runs the full core suite three times if changed. Document files, commands, results, risks and deviations in the handoff. End with M5B DONE.

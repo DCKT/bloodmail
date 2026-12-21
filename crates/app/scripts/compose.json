@@ -1,0 +1,20 @@
+[
+  {"t":0.2,"type":"type","text":"c"},
+  {"t":0.5,"type":"mark","name":"open"},
+  {"t":0.6,"type":"type","text":"one@example.org","every":0.015},
+  {"t":0.95,"type":"key","name":"Tab"},
+  {"t":1.1,"type":"type","text":"two@example.org","every":0.015},
+  {"t":1.45,"type":"key","name":"Tab"},
+  {"t":1.6,"type":"type","text":"three@example.org","every":0.015},
+  {"t":2.0,"type":"key","name":"Tab"},
+  {"t":2.15,"type":"type","text":"Subject A","every":0.015},
+  {"t":2.45,"type":"key","name":"Tab"},
+  {"t":2.6,"type":"type","text":"Hello","every":0.015},
+  {"t":2.8,"type":"key","name":"Enter"},
+  {"t":2.95,"type":"type","text":"World","every":0.015},
+  {"t":3.2,"type":"key","name":"Enter","cmd":true},
+  {"t":3.75,"type":"mark","name":"refused"},
+  {"t":3.85,"type":"key","name":"Escape"},
+  {"t":4.05,"type":"mark","name":"normal"},
+  {"t":4.15,"type":"key","name":"Escape"}
+]

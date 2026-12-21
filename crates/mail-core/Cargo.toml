@@ -1,0 +1,31 @@
+[package]
+name = "mail-core"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = "0.1.92"
+base64 = "0.23.1"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7.0.0"
+futures = "0.3.34"
+keyring = "4.2.0"
+mail-parser = { version = "1.0.6", features = ["full_encoding"] }
+rand = "0.10.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query", "form", "http2"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+url = "2.5.9"
+
+[dev-dependencies]
+mail-builder = "2.0.2"
+tempfile = "3.27.0"
+wiremock = "0.6.5"

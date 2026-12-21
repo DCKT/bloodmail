@@ -1,0 +1,13 @@
+[
+  {"t":0.2,"type":"type","text":"/"},
+  {"t":0.45,"type":"type","text":"welcome","every":0.025},
+  {"t":0.9,"type":"key","name":"Enter"},
+  {"t":1.35,"type":"type","text":":fixture-remote-result","every":0.02},
+  {"t":1.95,"type":"key","name":"Enter"},
+  {"t":2.45,"type":"mark","name":"merged"},
+  {"t":2.6,"type":"type","text":"j"},
+  {"t":2.75,"type":"key","name":"Enter"},
+  {"t":3.25,"type":"mark","name":"opened"},
+  {"t":3.4,"type":"type","text":"h"},
+  {"t":3.9,"type":"mark","name":"returned"}
+]

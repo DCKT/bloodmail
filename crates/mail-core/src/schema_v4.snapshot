@@ -1,0 +1,121 @@
+table bodies: CREATE TABLE bodies (
+        message_id       TEXT PRIMARY KEY,
+        text             TEXT,
+        html_unsanitized TEXT,
+        raw              BLOB,
+        attachment_names TEXT NOT NULL DEFAULT ''
+    )
+table drafts: CREATE TABLE drafts (
+        id TEXT PRIMARY KEY,
+        content TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        remote_id TEXT UNIQUE,
+        remote_message TEXT,
+        revision INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL CHECK(state IN ('clean','dirty','delete','send','failed')),
+        due INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        send_id TEXT UNIQUE,
+        send_at INTEGER,
+        conflict INTEGER NOT NULL DEFAULT 0,
+        failure TEXT
+    )
+index drafts_due: CREATE INDEX drafts_due ON drafts(due) WHERE due IS NOT NULL
+table fts: CREATE VIRTUAL TABLE fts USING fts5(
+        subject, sender, recipients, body,
+        tokenize = 'unicode61 remove_diacritics 2',
+        prefix = '3 4'
+    )
+table fts_config: CREATE TABLE 'fts_config'(k PRIMARY KEY, v) WITHOUT ROWID
+table fts_content: CREATE TABLE 'fts_content'(id INTEGER PRIMARY KEY, c0, c1, c2, c3)
+table fts_data: CREATE TABLE 'fts_data'(id INTEGER PRIMARY KEY, block BLOB)
+table fts_docsize: CREATE TABLE 'fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB)
+table fts_idx: CREATE TABLE 'fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID
+table labels: CREATE TABLE labels (
+        id   TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT ''
+    )
+table message_labels: CREATE TABLE message_labels (
+        message_id TEXT NOT NULL,
+        label_id   TEXT NOT NULL,
+        PRIMARY KEY (message_id, label_id)
+    ) WITHOUT ROWID
+table messages: CREATE TABLE messages (
+        seq           INTEGER PRIMARY KEY,
+        id            TEXT NOT NULL UNIQUE,
+        thread_id     TEXT NOT NULL,
+        internal_date INTEGER NOT NULL DEFAULT 0,
+        snippet       TEXT NOT NULL DEFAULT '',
+        subject       TEXT NOT NULL DEFAULT '',
+        from_addr     TEXT NOT NULL DEFAULT '',
+        to_addr       TEXT NOT NULL DEFAULT '',
+        cc_addr       TEXT NOT NULL DEFAULT '',
+        date_header   TEXT NOT NULL DEFAULT '',
+        -- 0 = body not stored yet; 1 = stored (or deliberately empty)
+        body_state    INTEGER NOT NULL DEFAULT 0,
+        body_failures INTEGER NOT NULL DEFAULT 0,
+        -- unix seconds; failed bodies are retried with exponential backoff
+        body_next_at  INTEGER NOT NULL DEFAULT 0,
+        -- rowid of this message in fts: newest message = largest key
+        fts_key       INTEGER
+    )
+index messages_fts_key: CREATE UNIQUE INDEX messages_fts_key ON messages(fts_key)
+index messages_pending: CREATE INDEX messages_pending ON messages(internal_date DESC) WHERE body_state = 0
+index messages_thread: CREATE INDEX messages_thread ON messages(thread_id, internal_date)
+table pending_ops: CREATE TABLE "pending_ops" (
+        id         INTEGER PRIMARY KEY,
+        group_id   INTEGER NOT NULL,
+        kind       TEXT NOT NULL,
+        thread_id  TEXT NOT NULL,
+        -- message id for star/unread: the thread's last visible message
+        target_id  TEXT,
+        -- label id for add_label/remove_label
+        label      TEXT,
+        -- JSON [{"id","base":[labels]}]: the exact label set of each touched
+        -- message before the op, refreshed by every rebase, so a permanent
+        -- failure reverts to the newest known server state.
+        messages   TEXT NOT NULL DEFAULT '[]',
+        -- the per-message delta of modify_messages rows (undo inverses)
+        adds       TEXT NOT NULL DEFAULT '[]',
+        removes    TEXT NOT NULL DEFAULT '[]',
+        -- 'queued' | 'in_flight' | 'confirmed'
+        state      TEXT NOT NULL DEFAULT 'queued',
+        -- the confirmation's history id; threads.* responses carry it, the
+        -- others get the next sync pass's id. Confirmed rows drop when a
+        -- pass's history id has reached it; they are never re-sent or
+        -- re-applied over sync.
+        confirm_history_id INTEGER,
+        -- per-row scheduling: no thread's backoff blocks another's head
+        next_attempt_at    INTEGER NOT NULL DEFAULT 0,
+        attempts           INTEGER NOT NULL DEFAULT 0
+    )
+index pending_ops_group: CREATE INDEX pending_ops_group ON pending_ops(group_id)
+index pending_ops_head: CREATE INDEX pending_ops_head ON pending_ops(state, next_attempt_at, id)
+index pending_ops_thread: CREATE INDEX pending_ops_thread ON pending_ops(thread_id, id)
+table sync_state: CREATE TABLE sync_state (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    ) WITHOUT ROWID
+table thread_labels: CREATE TABLE thread_labels (
+        label_id  TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        last_date INTEGER NOT NULL,
+        PRIMARY KEY (label_id, thread_id)
+    ) WITHOUT ROWID
+index thread_labels_date: CREATE INDEX thread_labels_date ON thread_labels(label_id, last_date DESC, thread_id DESC)
+table threads: CREATE TABLE threads (
+        id            TEXT PRIMARY KEY,
+        subject       TEXT NOT NULL DEFAULT '',
+        snippet       TEXT NOT NULL DEFAULT '',
+        senders       TEXT NOT NULL DEFAULT '',
+        last_date     INTEGER NOT NULL DEFAULT 0,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        unread_count  INTEGER NOT NULL DEFAULT 0,
+        history_id    TEXT
+    )
+table undo_log: CREATE TABLE undo_log (
+        group_id INTEGER PRIMARY KEY,
+        at_ms    INTEGER NOT NULL,
+        threads  TEXT NOT NULL DEFAULT '[]'
+    )

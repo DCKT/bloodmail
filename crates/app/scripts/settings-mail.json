@@ -1,0 +1,18 @@
+[
+  {"t":0.1,"type":"key","name":",","cmd":true},
+  {"t":0.2,"type":"tap","key":"appearance-Mail"},
+  {"t":0.3,"type":"tap","key":"appearance-On"},
+  {"t":0.4,"type":"tap","key":"settings-5-1"},
+  {"t":1.15,"type":"mark","name":"edited"},
+  {"t":1.25,"type":"key","name":"Escape"},
+  {"t":2.0,"type":"key","name":",","cmd":true},
+  {"t":2.1,"type":"type","text":"]"},
+  {"t":2.85,"type":"mark","name":"cancelled"},
+  {"t":2.95,"type":"type","text":"lj25j120","every":0.03},
+  {"t":3.35,"type":"key","name":"Enter"},
+  {"t":4.2,"type":"mark","name":"saved"},
+  {"t":4.3,"type":"key","name":",","cmd":true},
+  {"t":4.4,"type":"type","text":"]r","every":0.04},
+  {"t":5.25,"type":"mark","name":"defaults"},
+  {"t":5.35,"type":"key","name":"Escape"}
+]

@@ -1,0 +1,18 @@
+[
+ {
+  "t": 0.2,
+  "type": "type",
+  "text": "g",
+  "every": 0.02
+ },
+ {
+  "t": 0.8,
+  "type": "mark",
+  "name": "pending"
+ },
+ {
+  "t": 2.3,
+  "type": "mark",
+  "name": "expired"
+ }
+]

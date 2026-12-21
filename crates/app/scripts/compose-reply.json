@@ -1,0 +1,6 @@
+[
+  {"t":0.2,"type":"type","text":"R"},
+  {"t":0.6,"type":"mark","name":"prefilled"},
+  {"t":0.75,"type":"type","text":"Reply text","every":0.02},
+  {"t":1.55,"type":"mark","name":"written"}
+]

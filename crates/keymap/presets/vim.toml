@@ -1,0 +1,120 @@
+# Notation: keys written back to back, no separators: "gg", "dd", "<C-d>", "g<Space>".
+# Specials: <CR> <Esc> <Tab> <Space> <BS> <Del> <Up> <Down> <Left> <Right> <Home> <End> <PageUp> <PageDown>
+# <F1>..<F12> <lt> <gt> (literal < and >).
+# Modifiers: C- ctrl, S- shift, A- alt, D- cmd. Uppercase letters ("G") need no S-.
+# Sections: [mode.scope]. Modes: normal visual insert command hint.
+# Scopes: global (any context), mail (list + reader), list, reader, composer.
+# Bindings may not be a prefix of each other (no "g" next to "gg"). Insert/command/hint bind single keys only.
+# The most specific scope wins. Binding a key to "none" unbinds it (also hides a less specific scope).
+
+counts = true
+timeout_ms = 1000
+
+[normal.global]
+"<D-k>" = "palette"
+":" = "command_line"
+"?" = "help"
+
+[normal.mail]
+gg = "top"
+G = "bottom"
+a = "archive"
+dd = "trash"
+"!" = "spam"
+s = "star"
+m = "toggle_read"
+t = "label"
+M = "move"
+u = "undo"
+"<C-r>" = "redo"
+c = "compose"
+r = "reply"
+R = "reply_all"
+F = "forward"
+"/" = "search"
+gi = "go_inbox"
+gs = "go_starred"
+gt = "go_sent"
+gd = "go_drafts"
+ga = "go_all_mail"
+gl = "go_label"
+
+[normal.list]
+j = "move_down"
+k = "move_up"
+"<C-d>" = "half_page_down"
+"<C-u>" = "half_page_up"
+l = "open_thread"
+"<CR>" = "open_thread"
+x = "mark_thread"
+V = "visual_select"
+v = "visual_select"
+
+[normal.reader]
+j = "scroll_down"
+k = "scroll_up"
+"<C-d>" = "half_page_down"
+"<C-u>" = "half_page_up"
+J = "next_thread"
+K = "prev_thread"
+"}" = "next_message"
+"{" = "prev_message"
+za = "toggle_message"
+zR = "expand_all"
+zM = "collapse_all"
+h = "back_to_list"
+q = "back_to_list"
+"<Esc>" = "back_to_list"
+"<C-[>" = "back_to_list"
+f = "link_hints"
+I = "load_images"
+yy = "copy_text"
+gx = "open_in_browser"
+
+[normal.composer]
+ZZ = "send"
+i = "enter_insert"
+"<D-CR>" = "send"
+
+[visual.list]
+j = "move_down"
+k = "move_up"
+gg = "top"
+G = "bottom"
+"<C-d>" = "half_page_down"
+"<C-u>" = "half_page_up"
+x = "mark_thread"
+a = "archive"
+dd = "trash"
+"!" = "spam"
+s = "star"
+m = "toggle_read"
+t = "label"
+M = "move"
+V = "exit_mode"
+v = "exit_mode"
+"<Esc>" = "exit_mode"
+"<C-[>" = "exit_mode"
+
+[visual.global]
+":" = "command_line"
+"<D-k>" = "palette"
+"?" = "help"
+
+# Insert, command and hint modes bind single keys only; everything else passes through.
+[insert.global]
+"<Esc>" = "exit_mode"
+"<C-[>" = "exit_mode"
+"<D-k>" = "palette"
+
+[insert.composer]
+"<D-CR>" = "send"
+
+[command.global]
+"<Esc>" = "exit_mode"
+"<C-[>" = "exit_mode"
+"<CR>" = "confirm"
+
+[hint.global]
+"<Esc>" = "exit_mode"
+"<C-[>" = "exit_mode"

@@ -1,0 +1,61 @@
+[
+ {
+  "t": 0.2,
+  "type": "type",
+  "text": "2jl",
+  "every": 0.02
+ },
+ {
+  "t": 0.8,
+  "type": "mark",
+  "name": "opened"
+ },
+ {
+  "t": 0.9,
+  "type": "key",
+  "name": "Escape"
+ },
+ {
+  "t": 1.6,
+  "type": "mark",
+  "name": "back-esc"
+ },
+ {
+  "t": 1.7,
+  "type": "type",
+  "text": "l",
+  "every": 0.02
+ },
+ {
+  "t": 1.82,
+  "type": "type",
+  "text": "h",
+  "every": 0.02
+ },
+ {
+  "t": 2.42,
+  "type": "mark",
+  "name": "back-h"
+ },
+ {
+  "t": 2.52,
+  "type": "key",
+  "name": "Enter"
+ },
+ {
+  "t": 3.12,
+  "type": "mark",
+  "name": "enter-opens"
+ },
+ {
+  "t": 3.22,
+  "type": "type",
+  "text": "q",
+  "every": 0.02
+ },
+ {
+  "t": 3.82,
+  "type": "mark",
+  "name": "back-q"
+ }
+]

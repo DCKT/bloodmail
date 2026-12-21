@@ -1,0 +1,13 @@
+# M3 A review round 1
+
+Sol implements, parent reviews. Read AGENTS.md, docs/M3.md, docs/agents/tasks/m3a-review.md, docs/agents/handoffs/m3a.md and the mail-core README. Scope is crates/mail-core and docs/agents/handoffs/m3a-round1.md. Use target/cx. Preserve all prior changes and snapshots. No real data, git changes or delegation. Reviewer runs the loopback tests.
+
+Port both failing probe_ tests from target/tmp/m3-review/ws/crates/mail-core/tests/reviewer_drafts.rs and strengthen completion assertions. Both reproduced in review.
+
+1. Blocker. A writer delayed beyond the send deadline causes a timely cancel to send. Record eligibility at the CoreHandle call, coordinate sender claims with queued cancellation requests so the sender cannot overtake the cancel. Preserve strict late-cancel behavior and durable restore. Cover both boundaries and delayed writer.
+2. Blocker. Shutdown after fake Gmail sees a send but before its response, then restart, posts the same message twice. Persist an attempt marker before dispatch. Distinguish never-started overdue sends and explicitly rejected retryable attempts from ambiguous outcomes (including response loss, process interruption, transport timeout after dispatch). Avoid blind retries in both client and actor. Recover known delivery via the stable Message-ID in Sent if practical. When delivery cannot be determined, surface an explicit uncertain status, retain the content, avoid automatic resend or draft upload and document how to check before resending. Preserve successful 2xx with invalid body, 401 refresh, offline connection retries and 429/503 retry semantics. Keep the existing API compatible. Add fake-server regressions for ambiguous vs definitive outcomes. Any schema change must append v6 with pinned snapshot.
+3. Check draft create lost responses too, and guard against duplicate creates where feasible. Document residual limitations. Add the draft/outbox contract to the README, including recovery, events and limitations.
+
+Run fmt, workspace clippy all targets -D warnings, scoped non-loopback tests and cargo check -p app. Record results, files, risks and deviations in handoff. End M3A-ROUND1 DONE.
+
+4. Major. A single remote draft with an empty raw message aborts all updates, including inbox history advancement. The scratch test probe_malformed_draft_does_not_freeze_inbox observed history 1 instead of 2. Isolate per-draft decode failures, preserve any previous good copy and retry the bad version on a later list. Keep transient request failures distinct. Port this regression. Also check the passing missing-delete and truncated-2xx test in the same file.

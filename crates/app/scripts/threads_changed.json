@@ -1,0 +1,46 @@
+[
+ {
+  "t": 0.2,
+  "type": "type",
+  "text": "3j",
+  "every": 0.02
+ },
+ {
+  "t": 0.8,
+  "type": "mark",
+  "name": "before"
+ },
+ {
+  "t": 0.9,
+  "type": "type",
+  "text": ":",
+  "every": 0.02
+ },
+ {
+  "t": 1.02,
+  "type": "type",
+  "text": "fixture-new-mail",
+  "every": 0.02
+ },
+ {
+  "t": 1.44,
+  "type": "key",
+  "name": "Enter"
+ },
+ {
+  "t": 2.04,
+  "type": "mark",
+  "name": "after-event"
+ },
+ {
+  "t": 2.14,
+  "type": "type",
+  "text": "l",
+  "every": 0.02
+ },
+ {
+  "t": 2.74,
+  "type": "mark",
+  "name": "opened"
+ }
+]

@@ -1,0 +1,80 @@
+[
+ {
+  "t": 0.1,
+  "type": "type",
+  "text": "12",
+  "every": 0.02
+ },
+ {
+  "t": 0.7,
+  "type": "mark",
+  "name": "count"
+ },
+ {
+  "t": 0.8,
+  "type": "type",
+  "text": "j",
+  "every": 0.02
+ },
+ {
+  "t": 1.4,
+  "type": "mark",
+  "name": "after12j"
+ },
+ {
+  "t": 1.5,
+  "type": "type",
+  "text": "gg",
+  "every": 0.02
+ },
+ {
+  "t": 2.1,
+  "type": "mark",
+  "name": "after-gg"
+ },
+ {
+  "t": 2.2,
+  "type": "type",
+  "text": "G",
+  "every": 0.02
+ },
+ {
+  "t": 2.8,
+  "type": "mark",
+  "name": "after-G"
+ },
+ {
+  "t": 2.9,
+  "type": "type",
+  "text": "3",
+  "every": 0.02
+ },
+ {
+  "t": 3.02,
+  "type": "type",
+  "text": "k",
+  "every": 0.02
+ },
+ {
+  "t": 3.62,
+  "type": "mark",
+  "name": "after-3k"
+ },
+ {
+  "t": 3.72,
+  "type": "type",
+  "text": "gg",
+  "every": 0.02
+ },
+ {
+  "t": 3.86,
+  "type": "key",
+  "name": "d",
+  "ctrl": true
+ },
+ {
+  "t": 4.46,
+  "type": "mark",
+  "name": "after-ctrl-d"
+ }
+]

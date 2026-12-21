@@ -1,0 +1,95 @@
+[
+ {
+  "t": 0.1,
+  "type": "type",
+  "text": ":",
+  "every": 0.02
+ },
+ {
+  "t": 0.7,
+  "type": "mark",
+  "name": "cmd-open"
+ },
+ {
+  "t": 0.8,
+  "type": "type",
+  "text": "bogus",
+  "every": 0.02
+ },
+ {
+  "t": 1.0,
+  "type": "key",
+  "name": "Enter"
+ },
+ {
+  "t": 1.6,
+  "type": "mark",
+  "name": "bad-command"
+ },
+ {
+  "t": 1.7,
+  "type": "type",
+  "text": ":",
+  "every": 0.02
+ },
+ {
+  "t": 1.82,
+  "type": "key",
+  "name": "Escape"
+ },
+ {
+  "t": 2.42,
+  "type": "mark",
+  "name": "cmd-esc"
+ },
+ {
+  "t": 2.52,
+  "type": "type",
+  "text": ":",
+  "every": 0.02
+ },
+ {
+  "t": 2.64,
+  "type": "type",
+  "text": "set keymap=gmail",
+  "every": 0.02
+ },
+ {
+  "t": 3.06,
+  "type": "key",
+  "name": "Enter"
+ },
+ {
+  "t": 3.66,
+  "type": "mark",
+  "name": "switched"
+ },
+ {
+  "t": 3.76,
+  "type": "type",
+  "text": "o",
+  "every": 0.02
+ },
+ {
+  "t": 4.36,
+  "type": "mark",
+  "name": "gmail-open"
+ },
+ {
+  "t": 4.46,
+  "type": "type",
+  "text": "u",
+  "every": 0.02
+ },
+ {
+  "t": 4.58,
+  "type": "type",
+  "text": "?",
+  "every": 0.02
+ },
+ {
+  "t": 5.18,
+  "type": "mark",
+  "name": "gmail-help"
+ }
+]

@@ -1,0 +1,9 @@
+[
+ {"t": 0.1, "type": "type", "text": "2j", "every": 0.02},
+ {"t": 0.24, "type": "type", "text": "l", "every": 0.02},
+ {"t": 0.84, "type": "mark", "name": "top"},
+ {"t": 0.94, "type": "type", "text": "jGj", "every": 0.008},
+ {"t": 1.8, "type": "mark", "name": "bottom"},
+ {"t": 1.9, "type": "type", "text": "ggj", "every": 0.004},
+ {"t": 2.8, "type": "mark", "name": "top-plus-one"}
+]

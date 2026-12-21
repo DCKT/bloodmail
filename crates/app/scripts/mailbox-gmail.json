@@ -1,0 +1,17 @@
+[
+  {"t":0.2,"type":"type","text":"gt"},
+  {"t":0.6,"type":"key","name":"k","cmd":true},
+  {"t":0.9,"type":"type","text":"trash","every":0.03},
+  {"t":1.25,"type":"mark","name":"palette"},
+  {"t":1.4,"type":"key","name":"Enter"},
+  {"t":1.8,"type":"mark","name":"trash"},
+  {"t":1.95,"type":"type","text":"gl"},
+  {"t":2.25,"type":"mark","name":"labels"},
+  {"t":2.4,"type":"key","name":"Escape"},
+  {"t":2.7,"type":"mark","name":"cancelled"},
+  {"t":2.85,"type":"type","text":"gi"},
+  {"t":3.2,"type":"mark","name":"inbox"},
+  {"t":3.35,"type":"type","text":"gi"},
+  {"t":3.6,"type":"tap","key":"t00000"},
+  {"t":4.0,"type":"mark","name":"clicked"}
+]

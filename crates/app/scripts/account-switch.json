@@ -1,0 +1,14 @@
+[
+  {"t":0.2,"type":"key","name":"k","cmd":true},
+  {"t":0.45,"type":"type","text":"primary","every":0.02},
+  {"t":0.9,"type":"key","name":"Enter"},
+  {"t":1.75,"type":"key","name":"Enter"},
+  {"t":2.1,"type":"mark","name":"primary"},
+  {"t":2.25,"type":"key","name":"k","cmd":true},
+  {"t":2.55,"type":"type","text":"accounts","every":0.02},
+  {"t":2.95,"type":"key","name":"Enter"},
+  {"t":3.45,"type":"type","text":"secondary","every":0.02},
+  {"t":4.0,"type":"key","name":"Enter"},
+  {"t":5.0,"type":"key","name":"Enter"},
+  {"t":5.5,"type":"mark","name":"secondary"}
+]

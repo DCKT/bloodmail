@@ -1,0 +1,46 @@
+[
+ {
+  "t": 0.2,
+  "type": "type",
+  "text": "V",
+  "every": 0.02
+ },
+ {
+  "t": 0.5,
+  "type": "mark",
+  "name": "visual"
+ },
+ {
+  "t": 0.6,
+  "type": "type",
+  "text": "2j",
+  "every": 0.02
+ },
+ {
+  "t": 1.2,
+  "type": "mark",
+  "name": "range"
+ },
+ {
+  "t": 1.3,
+  "type": "type",
+  "text": "a",
+  "every": 0.02
+ },
+ {
+  "t": 1.9,
+  "type": "mark",
+  "name": "refused"
+ },
+ {
+  "t": 2.0,
+  "type": "key",
+  "name": "Escape",
+  "every": 0.02
+ },
+ {
+  "t": 2.6,
+  "type": "mark",
+  "name": "normal"
+ }
+]

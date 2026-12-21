@@ -1,0 +1,68 @@
+[
+ {
+  "t": 0.2,
+  "type": "type",
+  "text": "t",
+  "every": 0.02
+ },
+ {
+  "t": 0.8,
+  "type": "mark",
+  "name": "open"
+ },
+ {
+  "t": 0.9,
+  "type": "type",
+  "text": "wor",
+  "every": 0.02
+ },
+ {
+  "t": 1.5,
+  "type": "mark",
+  "name": "filtered"
+ },
+ {
+  "t": 1.6,
+  "type": "key",
+  "name": "Enter",
+  "every": 0.02
+ },
+ {
+  "t": 2.2,
+  "type": "mark",
+  "name": "refused"
+ },
+ {
+  "t": 2.3,
+  "type": "type",
+  "text": "t",
+  "every": 0.02
+ },
+ {
+  "t": 2.9,
+  "type": "mark",
+  "name": "open-again"
+ },
+ {
+  "t": 3.0,
+  "type": "type",
+  "text": "zzz",
+  "every": 0.02
+ },
+ {
+  "t": 3.6,
+  "type": "mark",
+  "name": "no-match"
+ },
+ {
+  "t": 3.7,
+  "type": "key",
+  "name": "Enter",
+  "every": 0.02
+ },
+ {
+  "t": 4.3,
+  "type": "mark",
+  "name": "notice"
+ }
+]

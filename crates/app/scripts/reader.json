@@ -1,0 +1,91 @@
+[
+ {
+  "t": 0.2,
+  "type": "type",
+  "text": "l",
+  "every": 0.02
+ },
+ {
+  "t": 0.8,
+  "type": "mark",
+  "name": "open-t0"
+ },
+ {
+  "t": 0.9,
+  "type": "type",
+  "text": "zR",
+  "every": 0.02
+ },
+ {
+  "t": 1.5,
+  "type": "mark",
+  "name": "expanded-all"
+ },
+ {
+  "t": 1.6,
+  "type": "type",
+  "text": "zM",
+  "every": 0.02
+ },
+ {
+  "t": 2.2,
+  "type": "mark",
+  "name": "collapsed"
+ },
+ {
+  "t": 2.3,
+  "type": "type",
+  "text": "{",
+  "every": 0.02
+ },
+ {
+  "t": 2.42,
+  "type": "type",
+  "text": "za",
+  "every": 0.02
+ },
+ {
+  "t": 3.02,
+  "type": "mark",
+  "name": "toggled"
+ },
+ {
+  "t": 3.12,
+  "type": "type",
+  "text": "J",
+  "every": 0.02
+ },
+ {
+  "t": 3.72,
+  "type": "mark",
+  "name": "next-thread"
+ },
+ {
+  "t": 3.82,
+  "type": "type",
+  "text": "K",
+  "every": 0.02
+ },
+ {
+  "t": 4.42,
+  "type": "mark",
+  "name": "prev-thread"
+ },
+ {
+  "t": 4.52,
+  "type": "type",
+  "text": "jjjG",
+  "every": 0.02
+ },
+ {
+  "t": 4.7,
+  "type": "type",
+  "text": "gg",
+  "every": 0.02
+ },
+ {
+  "t": 5.3,
+  "type": "mark",
+  "name": "scrolled"
+ }
+]

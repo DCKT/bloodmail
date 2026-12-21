@@ -1,0 +1,9 @@
+[
+  {"t":0.2,"type":"mark","name":"start"},
+  {"t":0.4,"type":"key","name":"d","ctrl":true},
+  {"t":0.8,"type":"mark","name":"paged"},
+  {"t":1.0,"type":"type","text":"l"},
+  {"t":1.35,"type":"mark","name":"reader"},
+  {"t":1.5,"type":"type","text":"hG"},
+  {"t":1.9,"type":"mark","name":"last"}
+]

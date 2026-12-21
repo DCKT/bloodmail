@@ -1,0 +1,8 @@
+[
+  {"t":0.2,"type":"type","text":"c"},
+  {"t":0.5,"type":"type","text":"partial","every":0.015},
+  {"t":0.75,"type":"key","name":"Tab","shift":true},
+  {"t":0.85,"type":"type","text":"Fast edit","every":0.01},
+  {"t":1.18,"type":"key","name":"Escape"},
+  {"t":1.65,"type":"mark","name":"closed"}
+]

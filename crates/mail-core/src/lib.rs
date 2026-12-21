@@ -1,0 +1,15 @@
+//! rune-mail core: Gmail client, SQLite store and sync. No UI.
+
+pub mod actor;
+pub mod auth;
+pub mod error;
+pub mod gmail;
+pub mod mime;
+pub mod ops;
+pub mod store;
+pub mod sync;
+
+pub use error::{Error, Result};
+pub use ops::{GroupId, Op};
+pub mod compose;
+pub use compose::{Draft, DraftKind, Mailbox, SendId};

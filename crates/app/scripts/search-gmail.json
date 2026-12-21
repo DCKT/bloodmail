@@ -1,0 +1,15 @@
+[
+  {"t":0.2,"type":"type","text":"/"},
+  {"t":0.45,"type":"type","text":"subject:","every":0.025},
+  {"t":0.9,"type":"key","name":"Enter"},
+  {"t":1.4,"type":"mark","name":"empty"},
+  {"t":1.55,"type":"key","name":"Escape"},
+  {"t":1.8,"type":"type","text":"/"},
+  {"t":2.05,"type":"type","text":"sent item","every":0.025},
+  {"t":2.5,"type":"key","name":"Enter"},
+  {"t":3.0,"type":"mark","name":"local"},
+  {"t":3.1,"type":"type","text":"o"},
+  {"t":3.5,"type":"mark","name":"opened"},
+  {"t":3.6,"type":"type","text":"u"},
+  {"t":4.0,"type":"mark","name":"returned"}
+]

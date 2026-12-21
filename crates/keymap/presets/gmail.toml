@@ -1,0 +1,70 @@
+# Same notation and sections as vim.toml. Sequences are written without separators ("gi"); "g i" also parses.
+# Gmail has no counts, no visual mode and no command line.
+
+counts = false
+timeout_ms = 1000
+
+[normal.global]
+"<D-k>" = "palette"
+"?" = "help"
+
+[normal.mail]
+e = "archive"
+"#" = "trash"
+"!" = "spam"
+s = "star"
+I = "mark_read"
+U = "mark_unread"
+l = "label"
+v = "move"
+z = "undo"
+c = "compose"
+r = "reply"
+a = "reply_all"
+f = "forward"
+"/" = "search"
+gi = "go_inbox"
+gs = "go_starred"
+gt = "go_sent"
+gd = "go_drafts"
+ga = "go_all_mail"
+gl = "go_label"
+
+[normal.list]
+j = "move_down"
+k = "move_up"
+o = "open_thread"
+"<CR>" = "open_thread"
+x = "mark_thread"
+
+[normal.reader]
+j = "next_thread"
+k = "prev_thread"
+"<Space>" = "page_down"
+"<S-Space>" = "page_up"
+n = "next_message"
+p = "prev_message"
+"<CR>" = "toggle_message"
+";" = "expand_all"
+":" = "collapse_all"
+u = "back_to_list"
+"<Esc>" = "back_to_list"
+F = "link_hints"
+
+[normal.composer]
+"<D-CR>" = "send"
+
+[insert.global]
+"<Esc>" = "exit_mode"
+"<D-k>" = "palette"
+
+[insert.composer]
+"<Esc>" = "close_composer"
+"<D-CR>" = "send"
+
+[command.global]
+"<Esc>" = "exit_mode"
+"<CR>" = "confirm"
+
+[hint.global]
+"<Esc>" = "exit_mode"

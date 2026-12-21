@@ -1,0 +1,6 @@
+[
+ {"t": 0.1, "type": "type", "text": "j", "every": 0.02},
+ {"t": 0.24, "type": "type", "text": "l", "every": 0.02},
+ {"t": 0.84, "type": "type", "text": "J", "every": 0.004},
+ {"t": 1.6, "type": "mark", "name": "scrolled"}
+]

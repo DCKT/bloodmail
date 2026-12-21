@@ -1,0 +1,63 @@
+[
+ {
+  "t": 0.1,
+  "type": "type",
+  "text": "2j",
+  "every": 0.02
+ },
+ {
+  "t": 0.24,
+  "type": "type",
+  "text": "l",
+  "every": 0.02
+ },
+ {
+  "t": 0.84,
+  "type": "mark",
+  "name": "top"
+ },
+ {
+  "t": 0.94,
+  "type": "type",
+  "text": "3j",
+  "every": 0.02
+ },
+ {
+  "t": 1.54,
+  "type": "mark",
+  "name": "after-3j"
+ },
+ {
+  "t": 1.64,
+  "type": "type",
+  "text": "k",
+  "every": 0.02
+ },
+ {
+  "t": 2.24,
+  "type": "mark",
+  "name": "after-k"
+ },
+ {
+  "t": 2.34,
+  "type": "type",
+  "text": "G",
+  "every": 0.02
+ },
+ {
+  "t": 2.94,
+  "type": "mark",
+  "name": "bottom"
+ },
+ {
+  "t": 3.04,
+  "type": "type",
+  "text": "gg",
+  "every": 0.02
+ },
+ {
+  "t": 3.64,
+  "type": "mark",
+  "name": "top-again"
+ }
+]

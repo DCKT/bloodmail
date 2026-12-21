@@ -1,0 +1,17 @@
+[
+  {"t":0.2,"type":"type","text":"l"},
+  {"t":0.55,"type":"type","text":"/"},
+  {"t":0.8,"type":"mark","name":"prompt"},
+  {"t":0.9,"type":"key","name":"Escape"},
+  {"t":1.15,"type":"mark","name":"cancelled"},
+  {"t":1.25,"type":"type","text":"/"},
+  {"t":1.5,"type":"type","text":"subject:\"sent item\"","every":0.025},
+  {"t":2.2,"type":"key","name":"Enter"},
+  {"t":2.85,"type":"mark","name":"local"},
+  {"t":3.0,"type":"key","name":"Enter"},
+  {"t":3.4,"type":"mark","name":"opened"},
+  {"t":3.5,"type":"type","text":"h"},
+  {"t":3.9,"type":"mark","name":"returned"},
+  {"t":4.05,"type":"key","name":"Escape"},
+  {"t":4.4,"type":"mark","name":"restored"}
+]

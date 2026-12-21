@@ -1,0 +1,16 @@
+From: me@example.com
+Date: Thu, 1 Jan 1970 00:00:00 +0000
+Message-ID: <00000000000000000000000000000001@rune-mail.local>
+To: =?UTF-8?B?Sm9zw6k=?= <j@example.com>
+Cc: a@x.com
+Bcc: b@x.com
+Subject: =?UTF-8?B?UmU6IGNhZsOp?=
+In-Reply-To: <parent@x>
+References: <first@x>
+ <parent@x>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+=C3=A9=3D=20
+> Hello
