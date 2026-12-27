@@ -115,6 +115,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(palette) = &s.palette {
         root = root.child(palette_overlay(s, palette, &t, overlay_top));
     }
+    if let Some(dialog) = &s.snoozes.dialog {
+        root = root.child(dialog.view(&t, overlay_top, overlay_height, cx.window_size().0));
+    }
+    if let Some(dialog) = &s.search.saved {
+        root = root.child(dialog.view(&t, overlay_top, overlay_height, cx.window_size().0));
+    }
     if let Some(panel) = &s.attachments {
         root = root.child(panel.view(&t, overlay_top, overlay_height, cx.window_size().0));
     }
@@ -358,7 +364,12 @@ fn list_pane(s: &State, t: &Theme, dark: bool, width: f32, header_padding: f32) 
         let visual = s.visual_bounds();
         let height = s.settings.density.row_height();
         let list = col()
-            .key("rows")
+            // Rune retains measured heights per growth stack. Different densities
+            // need independent stacks or old measurements shift restored offsets.
+            .key(match s.settings.density {
+                crate::settings::Density::Comfortable => "rows",
+                crate::settings::Density::Compact => "compact-rows",
+            })
             .w_full()
             .growth(GrowthSpec::default())
             .virtual_rows_key_with(
@@ -418,7 +429,7 @@ fn list_pane(s: &State, t: &Theme, dark: bool, width: f32, header_padding: f32) 
     };
     let accent = s.settings.accent.color(dark);
     let mut list = col().key("list").w(width).h_full().fill(t.card);
-    let show_settings_text = width - header_padding >= 200.0;
+    let show_settings_text = width - header_padding >= 248.0;
     let settings_button = || {
         row()
             .key("customize")
@@ -438,7 +449,10 @@ fn list_pane(s: &State, t: &Theme, dark: bool, width: f32, header_padding: f32) 
             .children(
                 show_settings_text.then(|| text("⌘,").font(type_::LABEL).color(t.text_secondary)),
             )
-            .on_press(|s: &mut State, _: &mut rune::Tx| s.open_settings())
+            .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                let fx = s.open_settings();
+                keys::apply(s, fx, tx);
+            })
     };
     if let Some(results) = &s.search.results {
         let scope = if results.remote_status == RemoteStatus::Unavailable {
@@ -469,15 +483,31 @@ fn list_pane(s: &State, t: &Theme, dark: bool, width: f32, header_padding: f32) 
                             .truncate()
                             .grow(1.),
                     )
+                    .children(
+                        s.mailbox_idle()
+                            .then(|| crate::saved_search::bookmark(s, t)),
+                    )
                     .children(s.mailbox_idle().then(settings_button)),
             )
             .child(
-                text(results.query.clone())
-                    .key("search-query")
-                    .font(type_::BODY)
-                    .color(t.text_secondary)
+                row()
+                    .w_full()
+                    .center_y()
                     .px(PANE_HEADER_PADDING)
-                    .truncate(),
+                    .gap(8.)
+                    .child(
+                        text(results.query.clone())
+                            .key("search-query")
+                            .font(type_::BODY)
+                            .color(t.text_secondary)
+                            .grow(1.)
+                            .min_w(0.)
+                            .truncate(),
+                    )
+                    .children(
+                        s.mailbox_idle()
+                            .then(|| crate::saved_search::save_button(s, t)),
+                    ),
             );
         let remote_status = match results.remote_status {
             RemoteStatus::Loading => Some("Searching Gmail…"),
@@ -512,6 +542,11 @@ fn list_pane(s: &State, t: &Theme, dark: bool, width: f32, header_padding: f32) 
                         .color(t.text)
                         .truncate()
                         .grow(1.),
+                )
+                .children(crate::snooze::header(s, t))
+                .children(
+                    s.mailbox_idle()
+                        .then(|| crate::saved_search::bookmark(s, t)),
                 )
                 .children(s.mailbox_idle().then(settings_button)),
         );
@@ -571,7 +606,12 @@ fn thread_row(s: &State, i: usize, dark: bool, in_visual: bool) -> El {
         .as_ref()
         .is_some_and(|results| i >= results.local_count());
     let owner = crate::unified::split(&th.id).0;
-    let date = dates::relative(th.last_date, s.now_ms, &Local);
+    let wake = !search && s.mailbox == crate::state::MailboxView::Snoozed;
+    let date = if wake {
+        s.snoozes.label(&th.id)
+    } else {
+        dates::relative(th.last_date, s.now_ms, &Local)
+    };
     let version = (
         sel,
         marked,
@@ -710,7 +750,11 @@ fn thread_row(s: &State, i: usize, dark: bool, in_visual: bool) -> El {
                                     }))
                                     .child(
                                         text(date.clone())
-                                            .key(format!("date-{}", th.id))
+                                            .key(if wake {
+                                                format!("snooze-until-{}", th.id)
+                                            } else {
+                                                format!("date-{}", th.id)
+                                            })
                                             .font(type_::LABEL)
                                             .color(t.text_secondary),
                                     ),

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -86,8 +87,70 @@ impl Default for Settings {
     }
 }
 
+pub(crate) type Signatures = BTreeMap<String, String>;
+
+pub(crate) struct SignatureChange<'a> {
+    pub owner: &'a str,
+    pub original: &'a str,
+    pub text: &'a str,
+}
+
+fn signatures(value: &toml::Value) -> Result<Signatures, ()> {
+    let mut result = Signatures::new();
+    for (owner, body) in value.as_table().ok_or(())? {
+        let text = body.as_str().ok_or(())?;
+        if !owner.contains('@')
+            || owner.chars().any(char::is_whitespace)
+            || text.contains('\0')
+            || result
+                .insert(owner.to_ascii_lowercase(), text.to_owned())
+                .is_some()
+        {
+            return Err(());
+        }
+    }
+    Ok(result)
+}
+
+fn write_signature(
+    doc: &mut toml_edit::DocumentMut,
+    change: SignatureChange<'_>,
+) -> Result<(), ()> {
+    use toml_edit::{Item, Table, value};
+    let entries = doc
+        .entry("signatures")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or(())?;
+    let mut keys = entries
+        .iter()
+        .map(|(key, _)| key)
+        .filter(|k| k.eq_ignore_ascii_case(change.owner));
+    let key = keys.next().unwrap_or(change.owner).to_owned();
+    if keys.next().is_some() {
+        return Err(());
+    }
+    drop(keys);
+    let mut next = value(change.text);
+    if let Some(old) = entries.get(&key) {
+        if old.as_str() != Some(change.original) {
+            return Err(());
+        }
+        *next.as_value_mut().unwrap().decor_mut() = old.as_value().unwrap().decor().clone();
+    } else if !change.original.is_empty() {
+        return Err(());
+    }
+    if change.text.trim().is_empty() {
+        entries.remove(&key);
+    } else {
+        entries.insert(&key, next);
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct Loaded {
+    pub(crate) signatures: Signatures,
     pub settings: Settings,
     pub diagnostic: Option<String>,
 }
@@ -123,10 +186,21 @@ impl Settings {
         let Ok(table) = source.parse::<toml::Table>() else {
             return invalid("settings.toml must contain valid TOML");
         };
+        Self::from_table(table)
+    }
+
+    fn from_table(table: toml::Table) -> Loaded {
         let mut settings = Self::default();
+        let mut saved_signatures = Signatures::new();
         let mut errors = Vec::new();
         for (key, value) in table {
             match key.as_str() {
+                "signatures" => match signatures(&value) {
+                    Ok(items) => saved_signatures = items,
+                    Err(()) => {
+                        errors.push("signatures must map unique mailbox addresses to plain text")
+                    }
+                },
                 "send_undo_seconds" => match integer(&value, 0, MAX_SEND_UNDO_SECONDS) {
                     Some(seconds) => settings.send_undo_seconds = seconds,
                     None => errors.push("send_undo_seconds must be an integer from 0 to 300"),
@@ -170,6 +244,7 @@ impl Settings {
         let diagnostic =
             (!errors.is_empty()).then(|| format!("settings.toml: {}", errors.join(". ")));
         Loaded {
+            signatures: saved_signatures,
             settings,
             diagnostic,
         }
@@ -179,7 +254,8 @@ impl Settings {
         self,
         path: &Path,
         original: Settings,
-    ) -> Result<Option<String>, ()> {
+        signature: Option<SignatureChange<'_>>,
+    ) -> Result<Loaded, ()> {
         use std::{
             fs,
             io::{ErrorKind, Write},
@@ -250,12 +326,25 @@ impl Settings {
             }
             doc[key] = item;
         }
+        let signature_changed = signature.is_some();
+        if let Some(change) = signature {
+            write_signature(&mut doc, change)?;
+        }
         let edited = doc.to_string();
+        let table = edited.parse::<toml::Table>().map_err(|_| ())?;
+        if signature_changed
+            && table
+                .get("signatures")
+                .is_some_and(|v| signatures(v).is_err())
+        {
+            return Err(());
+        }
+        let loaded = Self::from_table(table);
         fs::create_dir_all(parent).map_err(|_| ())?;
         let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|_| ())?;
         file.write_all(edited.as_bytes()).map_err(|_| ())?;
         file.persist(path).map_err(|_| ())?;
-        Ok(Self::parse(&edited).diagnostic)
+        Ok(loaded)
     }
 
     pub fn send_delay(self) -> Duration {
@@ -277,6 +366,7 @@ fn integer(value: &toml::Value, min: u32, max: u32) -> Option<u32> {
 
 fn invalid(message: &str) -> Loaded {
     Loaded {
+        signatures: Signatures::new(),
         settings: Settings::default(),
         diagnostic: Some(message.into()),
     }
@@ -293,6 +383,59 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn signature_edits_preserve_comments_other_mailboxes_and_external_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let s = Settings::default();
+        std::fs::write(
+            &path,
+            r#"[signatures]
+"Me@example.org" = 'Old' # keep
+"other@example.org" = 'Other'
+"#,
+        )
+        .unwrap();
+        let save = |original: &str, text: &str| {
+            s.save_changes(
+                &path,
+                s,
+                Some(SignatureChange {
+                    owner: "me@example.org",
+                    original,
+                    text,
+                }),
+            )
+        };
+        let signature = "Regards,\nAndré";
+        let loaded = save("Old", signature).unwrap();
+        assert_eq!(loaded.signatures["me@example.org"], signature);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("# keep"));
+        assert!(save("Old", "stale").is_err());
+        let loaded = save(signature, "").unwrap();
+        assert_eq!(loaded.signatures.len(), 1);
+        assert_eq!(loaded.signatures["other@example.org"], "Other");
+        assert!(save(signature, "stale").is_err());
+        assert_eq!(
+            save("", signature).unwrap().signatures["me@example.org"],
+            signature
+        );
+    }
+
+    #[test]
+    fn invalid_signatures_are_private_and_never_used() {
+        for source in [
+            "[signatures]\n'private@example.org' = ['Secret']",
+            "[signatures]\n'private@example.org' = 'Secret'\n'PRIVATE@example.org' = 'Other'",
+            "[signatures]\n'private@example.org' = 'Secret",
+        ] {
+            let loaded = Settings::parse(source);
+            assert!(loaded.signatures.is_empty());
+            let diagnostic = loaded.diagnostic.unwrap();
+            assert!(!diagnostic.contains("private") && !diagnostic.contains("Secret"));
+        }
+    }
+
+    #[test]
     fn appearance_save_preserves_unrelated_values_and_rejects_broken_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config/settings.toml");
@@ -305,21 +448,21 @@ mod tests {
             initials: false,
             ..Settings::default()
         };
-        settings.save_changes(&path, original).unwrap();
+        settings.save_changes(&path, original, None).unwrap();
         assert_eq!(Settings::load_from(Some(&path), None).settings, settings);
         std::fs::write(
             &path,
             "theme='dark' # retained\nsend_undo_seconds=22\n[future]\nx=2",
         )
         .unwrap();
-        settings.save_changes(&path, original).unwrap();
+        settings.save_changes(&path, original, None).unwrap();
         let result = std::fs::read_to_string(&path).unwrap();
         assert!(result.contains("# retained"));
         assert!(result.contains("[future]\nx=2"));
         assert_eq!(Settings::parse(&result).settings.send_undo_seconds, 22);
         for bad in ["theme = [", "[theme]\nx=2"] {
             std::fs::write(&path, bad).unwrap();
-            assert!(settings.save_changes(&path, original).is_err());
+            assert!(settings.save_changes(&path, original, None).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
         }
     }

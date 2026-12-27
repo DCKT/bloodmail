@@ -14,4 +14,6 @@ pub mod sync;
 pub use error::{Error, Result};
 pub use ops::{GroupId, Op};
 pub mod compose;
+mod formatting;
 pub use compose::{Draft, DraftKind, Mailbox, SendId};
+pub use formatting::{FormatRange, TextStyle};

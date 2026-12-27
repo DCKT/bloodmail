@@ -140,6 +140,7 @@ impl State {
                 }));
             }
         }
+        rows.retain(|row| self.in_snooze_scope(&row.id));
         rows.sort_by(|a, b| b.last_date.cmp(&a.last_date).then_with(|| b.id.cmp(&a.id)));
         Ok(rows)
     }

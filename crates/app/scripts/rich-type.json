@@ -1,0 +1,14 @@
+[
+  {"t":0.3,"type":"type","text":"gd","every":0.035},
+  {"t":0.87,"type":"key","name":"Enter"},
+  {"t":1.42,"type":"key","name":"b","cmd":true},
+  {"t":1.97,"type":"type","text":"bold","every":0.035},
+  {"t":2.61,"type":"key","name":"b","cmd":true},
+  {"t":3.16,"type":"type","text":" and ","every":0.035},
+  {"t":3.83,"type":"key","name":"i","cmd":true},
+  {"t":4.38,"type":"type","text":"slanted","every":0.035},
+  {"t":5.13,"type":"key","name":"i","cmd":true},
+  {"t":5.68,"type":"mark","name":"done"},
+  {"t":5.93,"type":"key","name":"Escape"},
+  {"t":6.48,"type":"mark","name":"closed"}
+]

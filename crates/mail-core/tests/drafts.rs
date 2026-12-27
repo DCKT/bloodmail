@@ -492,3 +492,180 @@ async fn missing_draft_delete_and_truncated_accepted_send_complete() {
 
 #[path = "drafts/attachments.rs"]
 mod attachments;
+
+fn styled_draft() -> Draft {
+    use mail_core::{Attachment, FormatRange, TextStyle};
+    let mut d = draft();
+    d.body = "Café & tea\n<img src=x>\n-- \nSam".into();
+    d.formatting = vec![
+        FormatRange {
+            start: 0,
+            end: "Café".len(),
+            style: TextStyle::Bold,
+        },
+        FormatRange {
+            start: 8,
+            end: 11,
+            style: TextStyle::Italic,
+        },
+        FormatRange {
+            start: d.body.len() - 3,
+            end: d.body.len(),
+            style: TextStyle::Underline,
+        },
+    ];
+    d.attachments
+        .push(Attachment::new("sample.bin", vec![0, 255, 42]).unwrap());
+    d
+}
+
+fn assert_styled_message(message: &serde_json::Value, draft: &Draft) {
+    let raw = URL_SAFE_NO_PAD
+        .decode(message["raw"].as_str().unwrap())
+        .unwrap();
+    let mime = std::str::from_utf8(&raw).unwrap();
+    let mixed = mime.find("multipart/mixed").unwrap();
+    let alternative = mime.find("multipart/alternative").unwrap();
+    let plain = mime.find("text/plain").unwrap();
+    let html = mime.find("text/html").unwrap();
+    assert!(mixed < alternative && alternative < plain && plain < html);
+    let parsed = mail_core::mime::parse_raw(&raw).unwrap();
+    assert_eq!(
+        parsed.text.unwrap().replace("\r\n", "\n").trim_end(),
+        draft.body
+    );
+    let rich = parsed.html.unwrap();
+    for fragment in [
+        "<strong>Café</strong>",
+        "<em>tea</em>",
+        "<u>Sam</u>",
+        "&amp;",
+        "&lt;img src=x&gt;",
+    ] {
+        assert!(
+            rich.contains(fragment),
+            "Missing {fragment} in fixture HTML: {rich}"
+        );
+    }
+    assert!(!rich.contains("<img"));
+    assert_eq!(parsed.attachment_names, ["sample.bin"]);
+    assert_eq!(
+        mail_core::mime::attachment_bytes(&raw, 0, "sample.bin").unwrap(),
+        [0, 255, 42]
+    );
+}
+
+#[tokio::test]
+async fn rich_draft_upload_and_synced_send_have_both_bodies_and_one_file() {
+    let f = Fake::new().await;
+    f.draft_call("POST", "drafts", 200, "m1", false).await;
+    f.draft_call("POST", "drafts/send", 200, "sent", false)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (h, rx, s) = start(&f, &dir.path().join("db"));
+    let d = styled_draft();
+    h.save_draft(d.clone());
+    changed(&rx);
+    changed(&rx);
+    let calls = f.calls("POST", "drafts").await;
+    assert_eq!(calls.len(), 1);
+    assert_styled_message(&calls[0]["message"], &d);
+    let saved = s.draft_by_id(&d.id).unwrap().unwrap();
+    assert_eq!(saved.formatting, d.formatting);
+    h.set_send_delay(Duration::ZERO);
+    let id = h.send(saved);
+    wait(&rx, |e| matches!(e, Event::Sent{id:i,..} if *i==id));
+    let calls = f.calls("POST", "drafts/send").await;
+    assert_eq!(calls.len(), 1);
+    assert_styled_message(&calls[0]["message"], &d);
+    assert!(h.shutdown_wait(TIMEOUT));
+}
+
+#[tokio::test]
+async fn rich_queued_snapshot_survives_restart_and_undo() {
+    let f = Fake::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (h, rx, _) = start(&f, &path);
+    h.set_send_delay(Duration::from_secs(60));
+    let d = styled_draft();
+    let id = h.send(d.clone());
+    wait(&rx, |e| matches!(e, Event::SendQueued{id:i,..} if *i==id));
+    assert!(h.shutdown_wait(TIMEOUT));
+    let (h, rx, s) = start(&f, &path);
+    assert_eq!(s.list_outbox().unwrap()[0].2.formatting, d.formatting);
+    h.cancel_send(id);
+    changed(&rx);
+    let restored = s.draft_by_id(&d.id).unwrap().unwrap();
+    assert_eq!(restored.formatting, d.formatting);
+    assert_eq!(restored.body, d.body);
+    assert_eq!(restored.attachments, d.attachments);
+    assert!(s.list_outbox().unwrap().is_empty());
+    assert!(h.shutdown_wait(TIMEOUT));
+    assert!(f.posts("/users/me").await.is_empty());
+}
+
+#[tokio::test]
+async fn rich_gmail_draft_import_recovers_only_matching_generated_markup() {
+    let f = Fake::new().await;
+    f.labels().await;
+    f.thread_404("t").await;
+    let dir = tempfile::tempdir().unwrap();
+    let (h, rx, s) = start(&f, &dir.path().join("db"));
+    let mut d = styled_draft();
+    d.body.push('\n');
+    let mime = d.mime(&"me@example.com".into()).unwrap();
+    for (start_id, next, message, raw) in [
+        ("1", "2", "styled", mime.clone()),
+        (
+            "2",
+            "3",
+            "changed",
+            mime.replace("<strong>", "<strong>different"),
+        ),
+    ] {
+        f.draft_history(start_id, next, Some(message)).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/users/me/messages/{message}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"raw": URL_SAFE_NO_PAD.encode(raw)})),
+            )
+            .with_priority(1)
+            .mount(&f.server)
+            .await;
+        sync(&h, &rx);
+        let saved = s.list_drafts().unwrap().pop().unwrap();
+        assert_eq!(saved.body, d.body);
+        assert_eq!(saved.attachments, d.attachments);
+        if message == "styled" {
+            assert_eq!(saved.formatting, d.formatting);
+        } else {
+            assert!(saved.formatting.is_empty());
+        }
+    }
+    assert!(h.shutdown_wait(TIMEOUT));
+}
+
+#[tokio::test]
+async fn rich_direct_send_retries_the_same_snapshot_and_restores_it_on_failure() {
+    let f = Fake::new().await;
+    f.draft_call("POST", "messages/send", 503, "", true).await;
+    f.op_fail("messages/send", 400).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (h, rx, s) = start(&f, &dir.path().join("db"));
+    let d = styled_draft();
+    h.set_send_delay(Duration::ZERO);
+    let id = h.send(d.clone());
+    wait(&rx, |e| matches!(e, Event::SendFailed{id:i,..} if *i==id));
+    let calls = f.calls("POST", "messages/send").await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    assert_styled_message(&calls[0], &d);
+    let restored = s.draft_by_id(&d.id).unwrap().unwrap();
+    assert_eq!(restored.formatting, d.formatting);
+    assert_eq!(restored.body, d.body);
+    assert_eq!(restored.attachments, d.attachments);
+    assert!(s.list_outbox().unwrap().is_empty());
+    assert!(h.shutdown_wait(TIMEOUT));
+}

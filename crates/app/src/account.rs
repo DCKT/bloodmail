@@ -507,6 +507,7 @@ impl State {
                 },
             );
         }
+        self.load_snoozes();
         self.refresh_search_worker();
     }
 
@@ -613,6 +614,8 @@ impl State {
     }
 
     fn prepare_account_change(&mut self, phase: Phase) {
+        self.snoozes.dialog = None;
+        self.search.saved = None;
         self.writing.reply_request = None;
         self.writing.forwarding = None;
         self.account.advance(phase);
@@ -798,6 +801,7 @@ impl State {
         self.sync = Sync::Starting;
         self.notice = None;
         if !self.unified.enabled {
+            self.load_snoozes();
             self.reload_list();
         }
         self.reload_outbox();
@@ -833,8 +837,7 @@ impl State {
                 }
                 core
             });
-        if !self.unified.enabled && self.mailbox == MailboxView::Inbox && self.unread_ids.is_none()
-        {
+        if !self.uses_mailbox_index() && self.unread_ids.is_none() {
             self.unread_stale = false;
             self.start_mailbox_load();
         }
@@ -928,6 +931,7 @@ impl State {
     }
 
     fn hide_account(&mut self) -> Vec<Effect> {
+        self.snoozes = Default::default();
         let mut effects = self.leave_search(false);
         effects.extend(self.web_close());
         self.account.core_epoch = self.account.core_epoch.wrapping_add(1);
@@ -974,6 +978,8 @@ impl State {
         self.visual = None;
         self.picker = None;
         self.palette = None;
+        self.snoozes.dialog = None;
+        self.search.saved = None;
         self.attachments = None;
         self.help = false;
         self.unread_ids = None;

@@ -9,6 +9,10 @@ timeout_ms = 1000
 "?" = "help"
 
 [normal.mail]
+B = "snooze"
+gz = "go_snoozed"
+"<D-s>" = "save_search"
+"<D-S-s>" = "saved_searches"
 e = "archive"
 "#" = "trash"
 "!" = "spam"

@@ -1,4 +1,4 @@
-//! Plain-text composition. Gmail message ids and Internet Message-IDs are distinct.
+//! Message composition. Gmail message ids and Internet Message-IDs are distinct.
 use crate::{Error, Result, store::StoredMessage};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Utc;
@@ -70,6 +70,8 @@ pub struct Draft {
     pub bcc: Vec<Mailbox>,
     pub subject: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub formatting: Vec<crate::FormatRange>,
     #[serde(default)]
     pub attachments: Vec<crate::Attachment>,
     /// Unix milliseconds.
@@ -89,6 +91,7 @@ impl Default for Draft {
             bcc: vec![],
             subject: String::new(),
             body: String::new(),
+            formatting: vec![],
             attachments: vec![],
             updated_at: Utc::now().timestamp_millis(),
             in_reply_to: None,
@@ -215,6 +218,16 @@ impl Draft {
         let msg = MessageParser::default()
             .parse(raw)
             .ok_or_else(|| Error::Decode("invalid remote draft".into()))?;
+        let body = msg
+            .text_bodies()
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("\r\n", "\n");
+        let formatting = msg
+            .html_body()
+            .next()
+            .and_then(|part| crate::formatting::recover(&body, &part.text()?))
+            .unwrap_or_default();
         Ok(Self {
             attachments: crate::attachment::decode(msg.attachments().map(|part| {
                 let name = part
@@ -233,11 +246,8 @@ impl Draft {
             cc: addresses(msg.cc()),
             bcc: addresses(msg.bcc()),
             subject: msg.subject().unwrap_or_default().into(),
-            body: msg
-                .text_bodies()
-                .collect::<Vec<_>>()
-                .join("\n")
-                .replace("\r\n", "\n"),
+            body,
+            formatting,
             in_reply_to: msg.in_reply_to().and_then(|v| v.first()).map(String::from),
             references: msg
                 .references()
@@ -333,6 +343,9 @@ impl Draft {
 
     fn headers(&self, from: &Mailbox, id: u128, at: i64) -> Result<String> {
         crate::attachment::validate(&self.attachments)?;
+        if self.formatting.iter().any(|r| !r.valid_for(&self.body)) {
+            return Err(Error::Decode("invalid formatting range".into()));
+        }
         let date = chrono::DateTime::from_timestamp_millis(at)
             .ok_or_else(|| Error::Decode("invalid date".into()))?
             .to_rfc2822();
@@ -386,8 +399,23 @@ impl Draft {
                 "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n"
             ));
         }
+        let alternative = format!("=_alternative_{id:032x}");
+        if !self.formatting.is_empty() {
+            out.push_str(&format!("Content-Type: multipart/alternative; boundary=\"{alternative}\"\r\n\r\n--{alternative}\r\n"));
+        }
         out.push_str("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n");
         out.push_str(&quoted_printable(&self.body));
+        if !self.formatting.is_empty() {
+            if self.body.ends_with(['\n', '\r']) {
+                out.push_str("\r\n");
+            }
+            out.push_str(&format!("--{alternative}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n"));
+            out.push_str(&quoted_printable(&crate::formatting::html(
+                &self.body,
+                &self.formatting,
+            )?));
+            out.push_str(&format!("--{alternative}--\r\n"));
+        }
         if !self.attachments.is_empty() {
             for file in &self.attachments {
                 out.push_str(&format!("--{boundary}\r\n"));

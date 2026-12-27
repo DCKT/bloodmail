@@ -67,3 +67,40 @@ is open the app handles selection, preview, save and dismissal directly.
 
 Both presets bind `<D-S-a>` to `attach_files` in `normal.composer` and
 `insert.composer`. Use the composer palette to remove files by number.
+
+In both presets, `normal.mail` maps `<D-s>` to `save_search` and `<D-S-s>`
+to `saved_searches`. The app handles name entry, selection, confirmation
+and dismissal inside the saved searches dialog.
+
+## Composer body motions (M10)
+
+The Vim preset adds bindings to `[normal.composer]`. The app uses them only
+when the last field was the message body. The engine resolves complete
+sequences and counts, including `0` as a standalone key. The app checks for
+an explicit count before feeding G to distinguish `1G` from `G`.
+
+| Default keys | Actions in the same order |
+|---|---|
+| h, j, k, l | body_left, body_down, body_up, body_right |
+| 0, ^, $ | body_line_start, body_first_nonblank, body_line_end |
+| w, b, e | body_next_word, body_previous_word, body_word_end |
+| gg, G | body_first_line, body_last_line |
+| a, I, A | body_append, body_insert_start, body_append_end |
+
+If an existing override binds a single `g` in the composer, unbind `gg`
+in that section to avoid the prefix conflict. For example, this keeps a
+custom help shortcut.
+
+```toml
+[normal.composer]
+gg = "none"
+g = "help"
+```
+
+## Local snooze (M11)
+
+Both presets bind `B` to `snooze` and `gz` to `go_snoozed` in
+`[normal.mail]`. In Inbox the first binding opens a time chooser. In Snoozed
+it returns the selected conversation early. The app handles chooser navigation
+and confirmation. Custom mail shortcuts that replace the entire g prefix
+must also unbind `gz` with `gz = "none"`.

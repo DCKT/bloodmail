@@ -48,6 +48,7 @@ pub struct Results {
 
 #[derive(Default)]
 pub struct Search {
+    pub(crate) saved: Option<crate::saved_search::Dialog>,
     pub prompt: Option<Prompt>,
     pub results: Option<Results>,
     generation: u64,
@@ -514,7 +515,9 @@ impl State {
         self.engine.reset();
         self.search.running = false;
         self.search.refresh_pending = false;
-        self.reader = if restore_reader { results.origin } else { None };
+        self.reader = results
+            .origin
+            .filter(|reader| restore_reader && self.in_snooze_scope(&reader.detail.summary.id));
         self.pane = if self.reader.is_some() {
             Pane::Reader
         } else {

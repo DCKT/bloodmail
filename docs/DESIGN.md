@@ -14,7 +14,7 @@ Fast, keyboard-first Gmail client. Native Rust UI with [Rune](https://github.com
 | Storage | SQLite (WAL) + FTS5 |
 | Threads | Gmail conversations |
 | HTML mail | Original rendering (WebKit-grade), method chosen by spike S2 |
-| Compose | Plain text |
+| Compose | Plain text with optional bold, italic and underline |
 | Keys | Modal. `vim` preset (default), `gmail` preset, user overrides |
 
 ### Why the Gmail API over IMAP
@@ -65,6 +65,8 @@ Rules:
 
 - Local FTS5 for instant results. Parse a subset of Gmail operators locally: `from:` `to:` `subject:` `label:` `is:unread` `has:attachment` `before:` `after:`.
 - Send the same query to Gmail (`q=`) at the same time and merge remote hits as they arrive.
+
+[M8](M8.md) stores named queries in private JSON files beside the mailbox database. The All accounts list uses the first mailbox in sorted address order and a digest of the account set so switching the active mailbox preserves that list. Only an explicit run submits a saved query through the ordinary search path.
 
 ## HTML rendering (biggest risk)
 
@@ -140,6 +142,8 @@ Rules learned in spike S1 (the capture hook does not see everything: IME commits
 | Undo / redo | `u` / `C-r` | `z` |
 | Compose / reply / reply all / forward | `c` / `r` / `R` / `F` | `c` / `r` / `a` / `f` |
 | Search | `/` | `/` |
+| Snooze or return early / open Snoozed | `B` / `gz` | `B` / `gz` |
+| Save search / open saved searches | `⌘S` / `⇧⌘S` | `⌘S` / `⇧⌘S` |
 | Command line / palette | `:` / `⌘K` | `⌘K` |
 | Go to inbox, starred, sent, drafts, all mail | `gi` `gs` `gt` `gd` `ga` | `g i` `g s` `g t` `g d` `g a` |
 | Go to label (picker) | `gl` | `g l` |
@@ -149,12 +153,14 @@ Rules learned in spike S1 (the capture hook does not see everything: IME commits
 | Open original in browser | `gx` | |
 | Help | `?` | `?` |
 
-Composer (plain text, `Tab` cycles To / Cc / Bcc / Subject / Body):
+In the composer, `Tab` cycles To / Cc / Bcc / Subject / Body.
+
+- In the body, use `⌘B`, `⌘I` and `⌘U` for bold, italic and underline. Use `⌘\` to clear formatting.
 
 - vim: opens in INSERT. `Esc` goes to composer NORMAL: `ZZ` or `:x` sends, `:w` saves the draft, `:q!` discards, `i` returns to INSERT.
 - gmail: `Esc` closes and keeps the draft.
 - Both presets use `⇧⌘A` to attach files and `⌘↵` to send.
-- Later: vim motions inside the body (needs the `TextEdit` caret API, not documented yet).
+- [M10](M10.md) adds Vim Normal navigation in the body. Movement uses Rune grapheme boundaries and logical lines. A caret highlight and line/column indicator show the position while the input is unfocused. The composer scrolls the highlight into view. Movement leaves autosave state unchanged.
 
 ## Performance budget
 
@@ -198,6 +204,16 @@ crates/
 
 **[M7](M7.md)** covers previewing, saving, forwarding and sending attachments. The composer captures file bytes at selection and persists them with the draft and delayed send.
 
+**[M8](M8.md)** adds named searches for individual mailboxes and All accounts.
+
+**[M9](M9.md)** stores an optional plain-text signature per mailbox in local settings. The composer inserts it once, after the sender is known and before the first edit. Draft reopening and send recovery use the stored body unchanged.
+
+**[M10](M10.md)** adds Vim motions and insert commands in the message body.
+
+**[M11](M11.md)** filters Inbox and Snoozed from the same local Inbox membership. Deadlines belong to a mailbox and thread. Search and unrelated views keep their ordinary membership. No Gmail action is queued when a thread is snoozed or wakes.
+
+**[M12](M12.md)** stores inline styles as UTF-8 byte ranges alongside plain draft text. The MIME renderer generates escaped HTML from those ranges and includes a plain-text alternative. The composer accepts only supported inline styles.
+
 Current status and next steps are in [ROADMAP.md](ROADMAP.md).
 
 ## Risks
@@ -210,7 +226,6 @@ Current status and next steps are in [ROADMAP.md](ROADMAP.md).
 ## Open questions
 
 - How much mail to cache locally by default (days or count)?
-- Signature support?
 
 ## Known performance gaps (M1)
 

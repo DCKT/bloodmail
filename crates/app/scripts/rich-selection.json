@@ -1,0 +1,13 @@
+[
+  {"t":0.3,"type":"type","text":"gd","every":0.035},
+  {"t":0.87,"type":"key","name":"Enter"},
+  {"t":1.42,"type":"key","name":"a","cmd":true},
+  {"t":1.97,"type":"key","name":"b","cmd":true},
+  {"t":2.52,"type":"tap","key":"compose-italic"},
+  {"t":3.07,"type":"key","name":"u","cmd":true},
+  {"t":3.62,"type":"mark","name":"styled"},
+  {"t":3.87,"type":"key","name":"Escape"},
+  {"t":4.42,"type":"mark","name":"normal"},
+  {"t":4.67,"type":"key","name":"Escape"},
+  {"t":5.22,"type":"mark","name":"closed"}
+]

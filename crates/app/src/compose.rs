@@ -49,15 +49,17 @@ pub struct Composer {
     pub draft: Draft,
     edits: [TextEdit; 5],
     pub focused: Option<Field>,
-    last_field: Field,
+    pub(crate) last_field: Field,
+    pub(crate) desired_column: Option<usize>,
     changed: bool,
+    saved_marks: Vec<rune::MarkRange>,
     pub(crate) loading_files: Option<std::sync::Arc<()>>,
     pub save_at: Option<u64>,
     pub held: bool,
 }
 
 impl Composer {
-    fn new(draft: Draft, first: Field, fresh: bool) -> Self {
+    fn new(mut draft: Draft, first: Field, fresh: bool, signature: Option<&str>) -> Self {
         let address_field = |list: &[Mailbox]| {
             TextEdit::new(
                 list.iter()
@@ -66,11 +68,25 @@ impl Composer {
                     .join(", "),
             )
         };
-        let mut body = TextEdit::new(draft.body.clone());
-        if fresh && draft.body.starts_with("\n\n") {
-            body.set_caret(0);
+        let mut caret = None;
+        if fresh {
+            if let Some(text) = signature.filter(|text| !text.trim().is_empty()) {
+                let index = match draft.kind {
+                    mail_core::DraftKind::New => draft.body.len(),
+                    _ => 0,
+                };
+                draft.body.insert_str(index, &format!("\n\n-- \n{text}"));
+                caret = Some(index);
+            } else if draft.body.starts_with("\n\n") {
+                caret = Some(0);
+            }
+        }
+        let mut body = crate::compose_format::body(&draft);
+        if let Some(index) = caret {
+            body.set_caret(index);
         }
         Self {
+            saved_marks: body.marks().to_vec(),
             edits: [
                 address_field(&draft.to),
                 address_field(&draft.cc),
@@ -81,6 +97,7 @@ impl Composer {
             draft,
             focused: None,
             last_field: first,
+            desired_column: None,
             changed: fresh,
             loading_files: None,
             save_at: None,
@@ -103,6 +120,7 @@ impl Composer {
         draft.bcc = recipients::parse(&self.edit(Field::Bcc).text);
         draft.subject.clone_from(&self.edit(Field::Subject).text);
         draft.body.clone_from(&self.edit(Field::Body).text);
+        draft.formatting = crate::compose_format::ranges(self.edit(Field::Body));
         draft
     }
 }
@@ -158,6 +176,22 @@ impl Writing {
 }
 
 impl State {
+    pub(crate) fn signature_owner(&self, owner: Option<&str>) -> Option<String> {
+        if self.unified.enabled && owner.is_none() {
+            return None;
+        }
+        let stored = self.mailbox_store(owner)?.account().ok()??;
+        if !stored.contains('@')
+            || stored.chars().any(char::is_whitespace)
+            || owner
+                .or(self.account.owner())
+                .is_some_and(|expected| !expected.eq_ignore_ascii_case(&stored))
+        {
+            return None;
+        }
+        Some(stored.to_ascii_lowercase())
+    }
+
     pub(crate) fn begin_composer(
         &mut self,
         draft: Draft,
@@ -174,7 +208,14 @@ impl State {
         if self.waiting_for_files() || !self.save_composer() {
             return vec![];
         }
-        self.writing.editor = Some(Composer::new(draft, field, fresh));
+        let signature = if fresh && !self.signatures.is_empty() {
+            self.signature_owner(self.writing.owner.as_deref())
+                .and_then(|owner| self.signatures.get(&owner))
+                .map(String::as_str)
+        } else {
+            None
+        };
+        self.writing.editor = Some(Composer::new(draft, field, fresh, signature));
         self.writing.decision = None;
         self.writing.discard_prefix = None;
         self.picker = None;
@@ -374,6 +415,7 @@ impl State {
             return;
         };
         if focused {
+            editor.desired_column = None;
             editor.focused = Some(field);
             editor.last_field = field;
             self.mode = Mode::Insert;
@@ -405,13 +447,25 @@ impl State {
         }
     }
 
+    // Rune's input-change hook tracks text bytes. Native undo/redo can restore
+    // different marks without touching the text or moving the selection.
+    pub(crate) fn check_body_formatting(&mut self, clock_ms: u64) {
+        if let Some(editor) = &self.writing.editor
+            && !editor.changed
+            && !editor.held
+            && editor.edit(Field::Body).marks() != editor.saved_marks
+        {
+            self.composer_changed(clock_ms);
+        }
+    }
+
     pub fn save_composer(&mut self) -> bool {
         let core = self.mailbox_core(self.writing.owner.as_deref()).cloned();
         let Some(editor) = &mut self.writing.editor else {
             return true;
         };
         editor.save_at = None;
-        if !editor.changed {
+        if !editor.changed && editor.edit(Field::Body).marks() == editor.saved_marks {
             return true;
         }
         let draft = editor.snapshot();
@@ -427,6 +481,7 @@ impl State {
             self.notice = Some("Draft storage unavailable".into());
             return false;
         }
+        editor.saved_marks = editor.edit(Field::Body).marks().to_vec();
         editor.changed = false;
         self.dirty = true;
         true
@@ -847,6 +902,11 @@ impl State {
     }
 
     pub fn draft_action(&mut self, action: Action, count: i64) -> Option<Vec<Effect>> {
+        if self.body_normal()
+            && let Some(fx) = self.body_action(action, count as usize)
+        {
+            return Some(fx);
+        }
         let editor = self.writing.editor.as_ref();
         if editor.is_none() && !self.writing.drafts {
             return None;
@@ -957,6 +1017,26 @@ impl State {
     }
 
     pub fn composer_unbound(&mut self, key: Key, at: u64, repeat: bool) -> Option<Vec<Effect>> {
+        if self.mode == Mode::Insert
+            && self.writing.editor.as_ref()?.focused == Some(Field::Body)
+            && key.mods()
+                == (keymap::Mods {
+                    cmd: true,
+                    ..Default::default()
+                })
+        {
+            let mark = match key.code() {
+                Code::Char('b') => Some(rune::Mark::Bold),
+                Code::Char('i') => Some(rune::Mark::Italic),
+                Code::Char('u') => Some(rune::Mark::Underline),
+                Code::Char('\\') => None,
+                _ => return None,
+            };
+            if !repeat {
+                self.format_body(mark, at);
+            }
+            return Some(vec![]);
+        }
         let prefix = self.writing.discard_prefix.take();
         if self.writing.editor.is_none() || self.mode != Mode::Normal || !key.mods().is_none() {
             return None;

@@ -4,6 +4,26 @@ The user reported successful testing on 2026-12-21 and approved the daily-driver
 
 ## Current milestone
 
+[M12](M12.md) adds bold, italic and underline in the message body. See the [handoff](agents/handoffs/m12.md). Native text selection and delivered formatting still need a manual check.
+
+## Local snooze
+
+[M11](M11.md) adds local snooze. Use `B` in Inbox to choose a time and `gz` to open Snoozed. See the [handoff](agents/handoffs/m11.md). Check waking from sleep in a native window.
+
+## Vim composer navigation
+
+[M10](M10.md) adds Vim navigation in the composer body. See the [handoff](agents/handoffs/m10.md). Native caret placement and scrolling still need a manual check.
+
+## Signatures
+
+[M9](M9.md) adds optional plain-text signatures for each sender. See the [handoff](agents/handoffs/m9.md). Editing focus and delivered formatting need a manual check.
+
+## Saved searches
+
+[M8](M8.md) adds saved searches. Use `⌘S` in results and `⇧⌘S` in the mailbox or reader. See the [handoff](agents/handoffs/m8.md). Real-window focus and online search still need a manual check.
+
+## Attachments
+
 [M7A](M7.md) adds preview and save for received attachments in the reader. See the [handoff](agents/handoffs/m7a.md). Quick Look presentation and Downloads permissions still need a manual macOS check.
 
 [M7B](M7.md) adds file selection, removal, forwarding and sending. The [handoff](agents/handoffs/m7b.md) covers the 20 MiB limit and migration of older drafts. Verify the native file picker and a test delivery on macOS.
@@ -20,22 +40,22 @@ The user reported successful testing on 2026-12-21 and approved the daily-driver
 | [M5](M5.md) | Keyboard presets, help, account lifecycle, settings, performance and macOS bundle |
 | [M6](M6.md) | Account switching and unified inbox |
 
-The alpha also includes [appearance](agents/handoffs/appearance.md), [settings](agents/handoffs/settings-ui.md), [notifications](agents/handoffs/sync-notifications.md), [external images](agents/handoffs/external-images.md), [window controls](agents/handoffs/titlebar.md) and [default mail app support](agents/handoffs/inbox-spacing-default-mail.md). The separate appearance code review remains open.
+The alpha also includes [appearance](agents/handoffs/appearance.md), [settings](agents/handoffs/settings-ui.md), [notifications](agents/handoffs/sync-notifications.md), [external images](agents/handoffs/external-images.md), [window controls](agents/handoffs/titlebar.md) and [default mail app support](agents/handoffs/inbox-spacing-default-mail.md). The [appearance review](M5.md#appearance-review) covers cancelling row spacing previews.
 
 ## Later
 
-Saved searches, Vim motions in the composer, rich-text compose, signatures, snooze and other platforms.
+Other platforms remain open.
 
 ## Known limits to revisit
 
 - Cold launches and first jumps can exceed the design budgets under load. See the [M5 review](M5.md#slice-d-review-2026-12-21).
 - M0: the S2 measuring script `target/app/spike-html/rerun.sh` was generated into a build folder and deleted while freeing disk; S2 is decided (C), recreate it from `crates/spike-html/SPIKE.md` only to re-measure.
 - M2: undo window is 60 s, the toast shows 8 s.
-- M3: plain text only (imported drafts can lose formatting and inline assets become ordinary files); ASCII addresses only; interrupted sends or draft creates can require manual resolution. Older rows lack attempt markers.
+- M3 supports ASCII addresses only. Interrupted sends or draft creates can require manual resolution. Older rows lack attempt markers.
+- M12 imports matching rune-mail formatting. Other HTML drafts may lose styling, and inline assets become ordinary attachments.
 
 ## Open questions
 
-- Signatures?
 - Send-undo delay: is 10 s the right default?
 
 ## How the work runs

@@ -1,0 +1,14 @@
+[
+  {"t":1.4,"type":"key","name":",","cmd":true},
+  {"t":1.8,"type":"tap","key":"appearance-Signature"},
+  {"t":2.3,"type":"mark","name":"unified"},
+  {"t":2.5,"type":"key","name":"Escape"},
+  {"t":3.1,"type":"key","name":"k","cmd":true},
+  {"t":3.5,"type":"type","text":"accounts","every":0.02},
+  {"t":3.9,"type":"key","name":"Enter"},
+  {"t":4.4,"type":"type","text":"beta.invalid","every":0.025},
+  {"t":4.9,"type":"key","name":"Enter"},
+  {"t":6.2,"type":"key","name":",","cmd":true},
+  {"t":6.6,"type":"type","text":"s"},
+  {"t":7.1,"type":"mark","name":"secondary"}
+]

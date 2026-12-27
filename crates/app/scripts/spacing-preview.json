@@ -1,0 +1,18 @@
+[
+  {"t":0.1,"type":"type","text":"350j","every":0.02},
+  {"t":1.1,"type":"mark","name":"base"},
+  {"t":1.3,"type":"key","name":",","cmd":true},
+  {"t":1.5,"type":"type","text":"jjl","every":0.02},
+  {"t":2.5,"type":"mark","name":"preview"},
+  {"t":2.7,"type":"key","name":"Escape"},
+  {"t":3.8,"type":"mark","name":"cancel"},
+  {"t":4.0,"type":"tap","key":"customize"},
+  {"t":4.3,"type":"tap","key":"appearance-Compact"},
+  {"t":4.9,"type":"tap","key":"appearance-Comfortable"},
+  {"t":5.5,"type":"tap","key":"appearance-Cancel"},
+  {"t":6.4,"type":"mark","name":"pointer"},
+  {"t":6.6,"type":"key","name":",","cmd":true},
+  {"t":6.8,"type":"type","text":"jjl","every":0.02},
+  {"t":7.1,"type":"key","name":"Enter"},
+  {"t":8.1,"type":"mark","name":"applied"}
+]

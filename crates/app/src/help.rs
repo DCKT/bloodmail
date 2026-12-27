@@ -45,9 +45,10 @@ fn available_in(action: Action, mode: Mode, ctx: Context) -> bool {
         ExitMode => mode != Mode::Normal,
         Help | Palette => true,
         GoDrafts => true,
-        CloseComposer | Discard | SaveDraft | Send | AttachFiles | EnterInsert => {
-            ctx == Context::Composer
-        }
+        BodyLeft | BodyDown | BodyUp | BodyRight | BodyLineStart | BodyLineEnd
+        | BodyFirstNonblank | BodyNextWord | BodyPreviousWord | BodyWordEnd | BodyFirstLine
+        | BodyLastLine | BodyAppend | BodyInsertStart | BodyAppendEnd | CloseComposer | Discard
+        | SaveDraft | Send | AttachFiles | EnterInsert => ctx == Context::Composer,
         OpenThread | MoveDown | MoveUp | MarkThread => ctx == Context::List,
         VisualSelect => ctx == Context::List && mode == Mode::Normal,
         BackToList => ctx != Context::List,

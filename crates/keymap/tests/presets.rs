@@ -99,6 +99,21 @@ fn vim_composer_and_other_modes() {
         &[
             ("ZZ", Send),
             ("i", EnterInsert),
+            ("h", BodyLeft),
+            ("j", BodyDown),
+            ("k", BodyUp),
+            ("l", BodyRight),
+            ("0", BodyLineStart),
+            ("$", BodyLineEnd),
+            ("^", BodyFirstNonblank),
+            ("w", BodyNextWord),
+            ("b", BodyPreviousWord),
+            ("e", BodyWordEnd),
+            ("gg", BodyFirstLine),
+            ("G", BodyLastLine),
+            ("a", BodyAppend),
+            ("I", BodyInsertStart),
+            ("A", BodyAppendEnd),
             (":", CommandLine),
             ("<D-CR>", Send),
         ],
@@ -140,7 +155,15 @@ fn vim_composer_and_other_modes() {
 fn composer_does_not_inherit_triage_bindings() {
     for p in [Preset::Vim, Preset::Gmail] {
         let mut rig = Rig::new(Engine::new(Keymap::preset(p)));
-        assert_eq!(rig.last(Normal, Composer, "a"), Outcome::Unbound, "{p}");
+        assert_eq!(
+            rig.last(Normal, Composer, "a"),
+            if p == Preset::Vim {
+                act(BodyAppend)
+            } else {
+                Outcome::Unbound
+            },
+            "{p}"
+        );
     }
 }
 

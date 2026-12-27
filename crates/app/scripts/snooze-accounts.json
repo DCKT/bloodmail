@@ -1,0 +1,11 @@
+[
+  {"t":0.8,"type":"mark","name":"both"},
+  {"t":1.05,"type":"type","text":"B","every":0.035},
+  {"t":1.69,"type":"key","name":"Enter"},
+  {"t":2.38,"type":"mark","name":"hidden"},
+  {"t":2.63,"type":"type","text":"gz","every":0.035},
+  {"t":3.3,"type":"mark","name":"deferred"},
+  {"t":3.55,"type":"type","text":"B","every":0.035},
+  {"t":4.19,"type":"type","text":"gi","every":0.035},
+  {"t":4.86,"type":"mark","name":"back"}
+]

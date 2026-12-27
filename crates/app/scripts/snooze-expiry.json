@@ -1,0 +1,7 @@
+[
+  {"t":0.8,"type":"mark","name":"inbox"},
+  {"t":1.05,"type":"type","text":"gz","every":0.035},
+  {"t":1.72,"type":"mark","name":"deferred"},
+  {"t":1.97,"type":"type","text":"gi","every":0.035},
+  {"t":2.64,"type":"mark","name":"back"}
+]

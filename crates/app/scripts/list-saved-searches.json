@@ -1,0 +1,6 @@
+[
+  {"t":0.3,"type":"tap","key":"saved-searches"},
+  {"t":0.9,"type":"mark","name":"list"},
+  {"t":1.1,"type":"key","name":"Escape"},
+  {"t":1.6,"type":"mark","name":"closed"}
+]

@@ -1,0 +1,10 @@
+[
+  {"t":0.3,"type":"type","text":"gd","every":0.06},
+  {"t":0.87,"type":"key","name":"Enter"},
+  {"t":1.47,"type":"key","name":"Escape"},
+  {"t":2.07,"type":"type","text":"gg04l2j","every":0.06},
+  {"t":2.94,"type":"mark","name":"target"},
+  {"t":3.14,"type":"type","text":"i","every":0.06},
+  {"t":3.65,"type":"type","text":"X","every":0.06},
+  {"t":4.16,"type":"mark","name":"edited"}
+]

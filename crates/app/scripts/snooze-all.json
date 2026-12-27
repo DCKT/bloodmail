@@ -1,0 +1,11 @@
+[
+  {"t":0.8,"type":"tap","key":"snooze-button"},
+  {"t":1.5,"type":"tap","key":"snooze-0"},
+  {"t":2.2,"type":"mark","name":"empty"},
+  {"t":2.45,"type":"tap","key":"snooze-button"},
+  {"t":3.15,"type":"tap","key":"snooze-view"},
+  {"t":3.85,"type":"mark","name":"deferred"},
+  {"t":4.1,"type":"type","text":"B","every":0.035},
+  {"t":4.74,"type":"type","text":"gi","every":0.035},
+  {"t":5.41,"type":"mark","name":"back"}
+]

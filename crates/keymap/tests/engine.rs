@@ -135,13 +135,14 @@ fn ambiguous_bindings_are_rejected() {
     // Across scopes: a global binding that prefixes a list binding.
     let e = err("[normal.global]\nd = \"help\"\n");
     assert!(e.contains("\"d\""), "{e}");
-    // Composer context sees only composer + global, so "g" there is fine.
+    // Only the new body motion conflicts here. Mail prefixes are out of scope.
+    assert!(err("[normal.composer]\ng = \"help\"\n").contains("prefix"));
     Keymap::preset(Preset::Vim)
-        .with_overrides("[normal.composer]\ng = \"help\"\n")
+        .with_overrides("[normal.composer]\ngg = \"none\"\ng = \"help\"\n")
         .unwrap();
     // Removing the longer ones first makes it legal.
     Keymap::preset(Preset::Vim)
-        .with_overrides("[normal.mail]\ngi = \"none\"\ngs = \"none\"\ngt = \"none\"\ngd = \"none\"\nga = \"none\"\ngl = \"none\"\ngg = \"none\"\ngx = \"none\"\n[normal.reader]\ngx = \"none\"\n[normal.list]\ng = \"help\"\n")
+        .with_overrides("[normal.mail]\ngz = \"none\"\ngi = \"none\"\ngs = \"none\"\ngt = \"none\"\ngd = \"none\"\nga = \"none\"\ngl = \"none\"\ngg = \"none\"\ngx = \"none\"\n[normal.reader]\ngx = \"none\"\n[normal.list]\ng = \"help\"\n")
         .unwrap();
 }
 

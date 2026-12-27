@@ -1,0 +1,19 @@
+[
+  {"t":0.8,"type":"mark","name":"restart"},
+  {"t":1.05,"type":"type","text":"ga","every":0.035},
+  {"t":1.72,"type":"mark","name":"all"},
+  {"t":1.97,"type":"type","text":"gi","every":0.035},
+  {"t":2.64,"type":"type","text":"/","every":0.035},
+  {"t":3.27,"type":"type","text":"subject:\"Welcome to rune-mail\"","every":0.035},
+  {"t":4.92,"type":"key","name":"Enter"},
+  {"t":5.62,"type":"mark","name":"search"},
+  {"t":5.87,"type":"key","name":"Escape"},
+  {"t":6.57,"type":"type","text":"gz","every":0.035},
+  {"t":7.24,"type":"mark","name":"deferred"},
+  {"t":7.49,"type":"key","name":"Enter"},
+  {"t":8.19,"type":"mark","name":"reader"},
+  {"t":8.44,"type":"tap","key":"unsnooze-button"},
+  {"t":9.14,"type":"mark","name":"restored"},
+  {"t":9.39,"type":"type","text":"gi","every":0.035},
+  {"t":10.06,"type":"mark","name":"inbox"}
+]

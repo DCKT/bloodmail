@@ -1,0 +1,10 @@
+[
+  {"t":0.3,"type":"type","text":"gd","every":0.035},
+  {"t":0.87,"type":"key","name":"Enter"},
+  {"t":1.42,"type":"mark","name":"loaded"},
+  {"t":1.67,"type":"key","name":"a","cmd":true},
+  {"t":2.22,"type":"tap","key":"compose-clear-format"},
+  {"t":2.77,"type":"mark","name":"cleared"},
+  {"t":3.02,"type":"key","name":"Escape"},
+  {"t":3.57,"type":"mark","name":"closed"}
+]

@@ -1,0 +1,593 @@
+//! Local deferral is a projection of Inbox membership, never a Gmail mutation.
+use crate::{
+    keys,
+    reduce::{Effect, now_ms},
+    state::{MailboxView, State},
+    unified,
+};
+use chrono::{DateTime, Local, TimeZone};
+use keymap::{Code, Key};
+use rune::{
+    Color, El, Tx, col, el, row, text,
+    tok::{Theme, type_},
+};
+use std::{
+    collections::BTreeMap,
+    fs::OpenOptions,
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+};
+
+type Deadlines = BTreeMap<String, i64>;
+const LIMIT: u64 = 1024 * 1024;
+const READ_ERROR: &str = "Could not read local snoozes. Check the mailbox files.";
+const WRITE_ERROR: &str = "Could not save this snooze. Check the mailbox files.";
+
+fn path(db: &Path) -> std::path::PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".snoozes.json");
+    name.into()
+}
+
+fn read(db: &Path, owner: &str) -> Result<Deadlines, ()> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path(db))
+    {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Deadlines::new()),
+        Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => f,
+        _ => return Err(()),
+    };
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(());
+    }
+    let mut data: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    if data["owner"].as_str() != Some(owner) || data.as_object().is_none_or(|obj| obj.len() != 2) {
+        return Err(());
+    }
+    let entries: Deadlines = serde_json::from_value(data["threads"].take()).map_err(|_| ())?;
+    if entries.iter().any(|(id, &when)| {
+        id.is_empty() || id.contains('|') || DateTime::from_timestamp_millis(when).is_none()
+    }) {
+        return Err(());
+    }
+    Ok(entries)
+}
+
+fn update(
+    db: &Path,
+    owner: &str,
+    id: &str,
+    original: Option<i64>,
+    until: Option<i64>,
+    now: i64,
+) -> Result<(), ()> {
+    let mut entries = read(db, owner)?;
+    entries.retain(|_, when| *when > now);
+    if entries.get(id).copied() != original || id.is_empty() || id.contains('|') {
+        return Err(());
+    }
+    if let Some(deadline) = until {
+        if deadline <= now {
+            return Err(());
+        }
+        entries.insert(id.into(), deadline);
+    } else {
+        entries.remove(id);
+    }
+    let bytes = serde_json::to_vec(&serde_json::json!({"owner":owner,"threads":entries}))
+        .map_err(|_| ())?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(db.parent().ok_or(())?).map_err(|_| ())?;
+    file.write_all(&bytes).map_err(|_| ())?;
+    file.as_file().sync_all().map_err(|_| ())?;
+    file.persist(path(db)).map_err(|_| ())?;
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct Snoozes {
+    deadlines: Deadlines,
+    pub next: Option<i64>,
+    // Once a filtered index has been installed keep using it through the last wake.
+    pub indexed: bool,
+    pub dialog: Option<Dialog>,
+}
+
+fn timestamp(ms: i64) -> String {
+    Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map_or_else(String::new, |dt| dt.format("%b %-d %H:%M").to_string())
+}
+
+impl Snoozes {
+    pub fn label(&self, id: &str) -> String {
+        self.deadlines
+            .get(id)
+            .map_or_else(String::new, |&ms| timestamp(ms))
+    }
+    fn schedule(&mut self) {
+        self.next = self.deadlines.values().copied().min();
+    }
+}
+
+pub(crate) struct Dialog {
+    id: Option<String>,
+    epoch: u64,
+    selected: usize,
+    times: [i64; 3],
+}
+
+fn choices(now: i64) -> [i64; 3] {
+    const HOUR: i64 = 3_600_000;
+    let tomorrow = Local
+        .timestamp_millis_opt(now)
+        .single()
+        .and_then(|dt| dt.date_naive().succ_opt())
+        .and_then(|d| d.and_hms_opt(9, 0, 0))
+        .and_then(|d| Local.from_local_datetime(&d).earliest())
+        .map_or(now + 24 * HOUR, |dt| dt.timestamp_millis());
+    [now + HOUR, tomorrow, now + 7 * 24 * HOUR]
+}
+
+impl State {
+    pub(crate) fn load_snoozes(&mut self) {
+        let now = now_ms();
+        let mut snoozes = Snoozes::default();
+        let mut failed = false;
+        for (owner, store) in self.mailbox_sources() {
+            let Some(db) = self.mailbox_path(owner) else {
+                continue;
+            };
+            let Ok(Some(address)) = store.account() else {
+                continue;
+            };
+            if owner
+                .or(self.account.owner())
+                .is_some_and(|o| !o.eq_ignore_ascii_case(&address))
+            {
+                continue;
+            }
+            let Ok(entries) = read(db, &address) else {
+                failed = true;
+                continue;
+            };
+            for (id, when) in entries {
+                if when > now {
+                    let id = match owner {
+                        Some(o) => unified::qualified(o, &id),
+                        None => id,
+                    };
+                    snoozes.deadlines.insert(id, when);
+                }
+            }
+        }
+        snoozes.schedule();
+        snoozes.indexed = snoozes.next.is_some();
+        self.snoozes = snoozes;
+        if failed {
+            self.notice = Some(READ_ERROR.into())
+        }
+    }
+
+    pub(crate) fn in_snooze_scope(&self, id: &str) -> bool {
+        match self.mailbox {
+            MailboxView::Inbox => !self.snoozes.deadlines.contains_key(id),
+            MailboxView::Snoozed => self.snoozes.deadlines.contains_key(id),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn wake_snoozes(&mut self, now: i64) -> Option<Vec<Effect>> {
+        if self.snoozes.next.is_none_or(|when| when > now) {
+            return None;
+        }
+        let mut ids = Vec::new();
+        self.snoozes.deadlines.retain(|id, when| {
+            if *when <= now {
+                ids.push(id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.snoozes.schedule();
+        if matches!(self.mailbox, MailboxView::Inbox | MailboxView::Snoozed) {
+            self.patch_rows(&ids);
+            self.rows_rev += 1;
+            self.dirty = true;
+        }
+        let mut fx = vec![];
+        if self.search.results.is_none() && self.mailbox == MailboxView::Snoozed {
+            if self
+                .reader_thread_id()
+                .is_some_and(|id| ids.iter().any(|expired| expired == id))
+            {
+                self.reader = None;
+                self.attachments = None;
+                self.pane = crate::state::Pane::List;
+                self.engine.reset();
+                fx.extend(self.web_close());
+            }
+            if self
+                .picker
+                .as_ref()
+                .is_some_and(|p| p.targets.iter().any(|id| ids.contains(id)))
+            {
+                self.picker_cancel();
+                fx.push(Effect::Blur);
+            }
+        }
+        Some(fx)
+    }
+
+    fn snooze_target(&self) -> Option<&str> {
+        let id = self.listing_selected()?;
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|r| r.detail.summary.id != id)
+        {
+            return None;
+        }
+        Some(id)
+    }
+
+    fn store_snooze(&self, id: &str, until: Option<i64>) -> Result<(), ()> {
+        let (owner, raw) = unified::split(id);
+        if owner.is_some() != self.unified.enabled {
+            return Err(());
+        }
+        let db = self.mailbox_path(owner).ok_or(())?;
+        let store = self.mailbox_store(owner).ok_or(())?;
+        let address = store.account().map_err(|_| ())?.ok_or(())?;
+        if owner
+            .or(self.account.owner())
+            .is_some_and(|o| !o.eq_ignore_ascii_case(&address))
+        {
+            return Err(());
+        }
+        if self
+            .list_by_ids(self.mailbox.scope(), &[id.to_owned()])
+            .map_err(|_| ())?
+            .is_empty()
+        {
+            return Err(());
+        }
+        update(
+            db,
+            &address,
+            raw,
+            self.snoozes.deadlines.get(id).copied(),
+            until,
+            now_ms(),
+        )
+    }
+
+    fn defer(&mut self, id: String, until: Option<i64>) -> Vec<Effect> {
+        if self.snooze_target() != Some(&id) || self.store_snooze(&id, until).is_err() {
+            self.notice = Some(WRITE_ERROR.into());
+            return vec![];
+        }
+        if let Some(when) = until {
+            self.snoozes.deadlines.insert(id.clone(), when);
+        } else {
+            self.snoozes.deadlines.remove(&id);
+        }
+        self.snoozes.schedule();
+        let indexed = self.uses_mailbox_index();
+        self.snoozes.indexed = true;
+        if indexed {
+            self.patch_rows(&[id]);
+        } else {
+            self.reload_list();
+        }
+        self.notice = Some(until.map_or_else(
+            || "Returned to Inbox".into(),
+            |ms| format!("Snoozed until {}", timestamp(ms)),
+        ));
+        self.show_mailbox(self.mailbox.clone())
+    }
+
+    pub(crate) fn toggle_snooze(&mut self) -> Vec<Effect> {
+        if !self.mailbox_idle() || self.search.results.is_some() {
+            return vec![];
+        }
+        let id = self.snooze_target().map(str::to_owned);
+        match self.mailbox {
+            MailboxView::Snoozed => {
+                if let Some(id) = id {
+                    self.defer(id, None)
+                } else {
+                    self.show_mailbox(MailboxView::Inbox)
+                }
+            }
+            MailboxView::Inbox => {
+                self.engine.reset();
+                self.snoozes.dialog = Some(Dialog {
+                    selected: if id.is_some() { 0 } else { 3 },
+                    id,
+                    epoch: self.listing_epoch,
+                    times: choices(now_ms()),
+                });
+                self.dirty = true;
+                vec![Effect::Blur]
+            }
+            _ => vec![],
+        }
+    }
+
+    pub(crate) fn snooze_key(&mut self, key: Key, repeat: bool) -> Vec<Effect> {
+        let Some(d) = self.snoozes.dialog.as_mut() else {
+            return vec![];
+        };
+        if !key.mods().is_none() {
+            return vec![];
+        }
+        let choice = match key.code() {
+            Code::Down | Code::Char('j') | Code::Tab if d.id.is_some() => {
+                d.selected = (d.selected + 1) % 4;
+                self.dirty = true;
+                return vec![];
+            }
+            Code::Up | Code::Char('k') if d.id.is_some() => {
+                d.selected = (d.selected + 3) % 4;
+                self.dirty = true;
+                return vec![];
+            }
+            Code::Enter if !repeat => d.selected,
+            Code::Esc if !repeat => 4,
+            Code::Char(c @ '1'..='3') if !repeat => (c as usize) - ('1' as usize),
+            _ => return vec![],
+        };
+        self.choose_snooze(choice)
+    }
+
+    fn choose_snooze(&mut self, index: usize) -> Vec<Effect> {
+        let Some(d) = self.snoozes.dialog.take() else {
+            return vec![];
+        };
+        self.dirty = true;
+        if !self.mailbox_idle()
+            || d.epoch != self.listing_epoch
+            || self.mailbox != MailboxView::Inbox
+            || self.search.results.is_some()
+        {
+            return vec![];
+        }
+        match (index, d.id) {
+            (3, _) => self.show_mailbox(MailboxView::Snoozed),
+            (0..=2, Some(id)) => self.defer(id, Some(d.times[index])),
+            _ => vec![],
+        }
+    }
+}
+
+pub(crate) fn header(s: &State, t: &Theme) -> Option<El> {
+    if !s.mailbox_idle() {
+        return None;
+    }
+    static CLOCK: rune::Icon = rune::Icon {
+        name: "snooze",
+        view: 24.,
+        body: r#"<circle cx="12" cy="12" r="9" stroke="currentColor" fill="none" stroke-width="1.8"/><path d="M12 6V12L16 14" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round"/>"#,
+    };
+    let (key, title) = match s.mailbox {
+        MailboxView::Inbox => ("snooze-button", "Snooze or view Snoozed"),
+        MailboxView::Snoozed if s.listing_selected().is_some() => ("unsnooze-button", "Unsnooze"),
+        MailboxView::Snoozed => ("snooze-inbox", "Return to Inbox"),
+        _ => return None,
+    };
+    let epoch = s.listing_epoch;
+    let selected = s.listing_selected().map(str::to_owned);
+    Some(
+        row()
+            .key(key)
+            .label(title)
+            .role("button")
+            .help(title)
+            .center()
+            .px(6.)
+            .py(5.)
+            .radius(7.)
+            .fill(t.bg)
+            .hover(t.hover)
+            .child(rune::icon(&CLOCK, 16.).color(t.text))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if epoch == s.listing_epoch && selected.as_deref() == s.listing_selected() {
+                    let fx = s.toggle_snooze();
+                    keys::apply(s, fx, tx);
+                }
+            }),
+    )
+}
+
+impl Dialog {
+    pub fn view(&self, t: &Theme, top: f32, height: f32, width: f32) -> El {
+        let button = |key: String, title: String, index: usize| {
+            row()
+                .key(key)
+                .role("button")
+                .label(title.clone())
+                .w_full()
+                .padding(10.)
+                .radius(7.)
+                .fill(if self.selected == index {
+                    t.control_off
+                } else {
+                    t.bg
+                })
+                .hover(t.hover)
+                .child(text(title).font(type_::BODY).color(t.text).wrap())
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    let fx = s.choose_snooze(index);
+                    keys::apply(s, fx, tx);
+                })
+        };
+        let mut panel = col()
+            .key("snooze-dialog")
+            .label("Snooze")
+            .role("dialog")
+            .modal_tx(false, |s: &mut State, tx: &mut Tx| {
+                let fx = s.choose_snooze(4);
+                keys::apply(s, fx, tx);
+            })
+            .w((width - 24.).clamp(200., 420.))
+            .max_h(height)
+            .scroll(rune::ScrollSpec::default())
+            .gap(8.)
+            .padding(16.)
+            .radius(12.)
+            .fill(t.card)
+            .border(1., t.card_border)
+            .child(text("Snooze on this Mac").font(type_::TITLE).color(t.text));
+        if self.id.is_some() {
+            for (i, name) in ["In one hour", "Tomorrow", "In one week"]
+                .iter()
+                .enumerate()
+            {
+                panel = panel.child(button(
+                    format!("snooze-{i}"),
+                    format!("{}  {name} · {}", i + 1, timestamp(self.times[i])),
+                    i,
+                ));
+            }
+        }
+        panel = panel
+            .child(button("snooze-view".into(), "View Snoozed".into(), 3))
+            .child(button("snooze-cancel".into(), "Cancel".into(), 4));
+        el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
+            .pt(top)
+            .center()
+            .fill(Color::BLACK.alpha(0.35))
+            .child(panel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        fixture,
+        state::{Keys, Sync},
+    };
+    use keymap::Action;
+    use mail_core::store::Store;
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    fn mailbox() -> (tempfile::TempDir, State) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("mail.db");
+        fixture::generate(&db, 7, 1_750_000_000_000).unwrap();
+        let mut s = State::new(
+            Some(Store::open_readonly(&db).unwrap()),
+            None,
+            Sync::Local,
+            Keys::defaults(),
+        );
+        s.db_path = Some(db);
+        s.load_unread_sync();
+        (dir, s)
+    }
+
+    fn defer_selected(s: &mut State) -> (String, i64) {
+        let id = s.listing_selected().unwrap().to_string();
+        s.toggle_snooze();
+        s.choose_snooze(0);
+        assert!(s.listing_index_of(&id).is_none());
+        (id, s.snoozes.next.unwrap())
+    }
+
+    #[test]
+    fn wake_at_exact_deadline_restores_inbox_and_counts() {
+        let (_d, mut s) = mailbox();
+        let unread = s.unread_count();
+        let (id, deadline) = defer_selected(&mut s);
+        assert_eq!(s.total, 6);
+        s.patch_rows(std::slice::from_ref(&id));
+        assert_eq!(s.total, 6);
+        assert!(s.wake_snoozes(deadline - 1).is_none());
+        assert!(s.wake_snoozes(deadline).is_some());
+        assert_eq!(s.total, 7);
+        assert_eq!(s.listing_index_of(&id), Some(0));
+        assert_eq!(s.unread_count(), unread);
+        assert!(s.snoozes.next.is_none());
+    }
+
+    #[test]
+    fn expiry_closes_the_snoozed_reader_without_stealing_search_focus() {
+        for search in [false, true] {
+            let (_d, mut s) = mailbox();
+            let (id, deadline) = defer_selected(&mut s);
+            s.show_mailbox(MailboxView::Snoozed);
+            s.apply_action(Action::OpenThread, 1, false);
+            assert_eq!(s.reader_thread_id(), Some(id.as_str()));
+            if search {
+                s.submit_search("is:unread");
+            }
+            s.wake_snoozes(deadline);
+            assert_eq!(s.total, 0);
+            if search {
+                assert_eq!(s.search.results.as_ref().unwrap().query, "is:unread");
+                s.dismiss_search();
+            }
+            assert!(s.reader.is_none());
+            assert!(s.listing_selected().is_none());
+        }
+    }
+
+    #[test]
+    fn expiry_leaves_all_mail_unchanged() {
+        let (_d, mut s) = mailbox();
+        let (id, deadline) = defer_selected(&mut s);
+        s.show_mailbox(MailboxView::AllMail);
+        let before = (s.total, s.selected.clone(), s.unread_count());
+        assert!(s.listing_index_of(&id).is_some());
+        s.wake_snoozes(deadline);
+        assert_eq!(before, (s.total, s.selected.clone(), s.unread_count()));
+        s.show_mailbox(MailboxView::Inbox);
+        assert_eq!(s.total, 7);
+    }
+
+    #[test]
+    fn stale_dialog_and_invalid_sidecars_leave_mail_visible() {
+        let (dir, mut s) = mailbox();
+        s.toggle_snooze();
+        s.listing_epoch += 1;
+        s.choose_snooze(0);
+        let file = path(s.db_path.as_ref().unwrap());
+        assert!(!file.exists());
+        for malformed in [
+            "{",
+            r#"{"owner":"other","threads":{}}"#,
+            r#"{"owner":"me@example.com","threads":{"id":"invalid"}}"#,
+        ] {
+            fs::write(&file, malformed).unwrap();
+            s.toggle_snooze();
+            s.choose_snooze(0);
+            assert_eq!(s.notice.as_deref(), Some(WRITE_ERROR));
+            assert_eq!(s.total, 7);
+            assert_eq!(fs::read_to_string(&file).unwrap(), malformed);
+        }
+        fs::remove_file(&file).unwrap();
+        symlink(dir.path().join("missing"), &file).unwrap();
+        s.toggle_snooze();
+        s.choose_snooze(0);
+        assert!(file.is_symlink());
+        fs::remove_file(&file).unwrap();
+        defer_selected(&mut s);
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+}

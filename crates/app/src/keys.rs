@@ -65,7 +65,7 @@ pub fn convert(ev: &KeyEvent) -> Vec<Key> {
     }
 }
 
-fn now_ms(tx: &Tx) -> u64 {
+pub(crate) fn now_ms(tx: &Tx) -> u64 {
     (tx.clock().max(0.0) * 1000.0) as u64
 }
 
@@ -83,6 +83,14 @@ pub fn apply(s: &State, effects: Vec<Effect>, tx: &mut Tx) {
                 s.web.pending_due.set(tx.clock() + PENDING_DELAY);
                 tx.wake_after_key(PENDING_WAKE, Duration::from_secs_f64(PENDING_DELAY));
             }
+            Effect::CaptureListOffset => {
+                tx.read_scroll_offset("list-viewport", |s: &mut State, pos, _| {
+                    if let Some(pos) = pos {
+                        s.remember_list_offset(pos.offset[1]);
+                    }
+                })
+            }
+            Effect::RestoreListOffset(y) => tx.scroll_to_y("list-viewport", y),
             Effect::ScrollList(id) => {
                 if s.uses_inbox_slots()
                     && let Some(index) = s.win.pos_of(&id)
@@ -119,6 +127,8 @@ pub fn apply(s: &State, effects: Vec<Effect>, tx: &mut Tx) {
             Effect::FocusCmdline => tx.focus_when_shown("cmdline", true),
             Effect::FocusPalette => tx.focus_when_shown("palette-input", true),
             Effect::FocusPicker => tx.focus_when_shown("label-filter", true),
+            Effect::FocusSignature => tx.focus_when_shown("signature-input", true),
+            Effect::FocusSavedName => tx.focus_when_shown("saved-name", true),
             Effect::FocusSearch => tx.focus_when_shown("search-input", true),
             Effect::RunSearch { generation, query } => {
                 if let Some(worker) = &s.search.worker {
@@ -143,6 +153,11 @@ pub fn apply(s: &State, effects: Vec<Effect>, tx: &mut Tx) {
                     core.cancel_remote_search();
                 }
             }
+            Effect::RevealBodyCaret => tx.scroll_center_highlight_unless_visible_in_instant(
+                "compose-body-scroll",
+                "compose-body",
+                "compose-caret",
+            ),
             Effect::FocusComposer(field) => tx.focus_when_shown(field.key(), true),
             Effect::Blur => tx.blur(),
             Effect::Quit => tx.quit(),
@@ -185,6 +200,8 @@ pub fn composer_changed(s: &mut State, tx: &mut Tx) {
 pub fn capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.mods.cmd
         && !s.account.blocks_mail()
+        && s.snoozes.dialog.is_none()
+        && s.search.saved.is_none()
         && s.attachments.is_none()
         && !s.help
         && s.settings_panel.is_none()
@@ -246,13 +263,21 @@ pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     if let Some(end) = s.toast_end_ms() {
         to_next_minute = to_next_minute.min((end - s.now_ms).max(1) as u64);
     }
+    let wake = s.wake_snoozes(s.now_ms);
+    let woke = wake.is_some();
+    if let Some(fx) = wake {
+        apply(s, fx, tx);
+    }
+    if let Some(deadline) = s.snoozes.next {
+        to_next_minute = to_next_minute.min(deadline.saturating_sub(s.now_ms).max(1) as u64);
+    }
     if let Some(send_wake) = s.send_wake_ms() {
         to_next_minute = to_next_minute.min(send_wake);
     }
     tx.wake_after_key(MINUTE_WAKE, Duration::from_millis(to_next_minute));
     // The toast was up when the poll started and is past its time now.
     let toast_gone = toast_up && s.toast_end_ms().is_none();
-    expired || new_minute || slow || toast_gone || send_seconds != s.send_seconds()
+    woke || expired || new_minute || slow || toast_gone || send_seconds != s.send_seconds()
 }
 
 #[cfg(test)]

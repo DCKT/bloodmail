@@ -230,10 +230,19 @@ local listener, prints PASS/FAIL per check and exits non-zero on a failure. `--p
 ## Settings (M5)
 
 From the mailbox or reader in Normal mode, choose **Settings** or press **⌘,**.
-Select **Appearance** with `[` or **Mail** with `]`. Use ↑ and ↓ or j and k to move
-between rows, and ← and → or h and l to choose. Tab and Shift-Tab cycle through
-both tabs. Click a value or type digits on a numeric row. Press r to reset the
-current tab. Enter saves both tabs and Escape cancels all edits.
+Select **Appearance** with `[`, **Mail** with `]`, or **Signature** with `s`.
+Tab and Shift-Tab cycle through all sections. On Appearance and Mail, use ↑ and ↓
+or j and k to move between rows, and ← and → or h and l to choose. Click a value
+or type digits on a numeric row. Press r to reset that tab or Enter to save all
+changes. Escape cancels all edits.
+
+**Signature (M9)** is optional and local to this Mac. Select an individual mailbox
+with a known address to edit its signature. Type plain text, use Enter for a new
+line and press ⌘Enter to save. Choose **Clear** and save to disable the signature.
+The composer adds a `-- ` separator and the sender’s signature as editable text
+below the caret, after any prefilled email link text and above quoted mail. All
+accounts uses the chosen sender for new mail and the original mailbox for replies
+and forwards. Reopening or restoring a draft preserves its body exactly.
 
 In the packaged app, choose **Mail → Default email app → Make default** or
 press Space on that row. This asks macOS to open email links in rune-mail.
@@ -241,7 +250,13 @@ The change is independent of Save, Cancel and Reset. An email link opens a draft
 for review. In All accounts, choose a sender first. If another draft or dialog
 is open, finish it and follow the link again.
 
-Appearance changes preview immediately. Saving Mail applies notifications and the
+Appearance changes preview immediately. Cancelling a density preview restores the
+original mailbox scroll position when the list and selection are unchanged. If
+the selection moves, the list changes size or the viewport height changes, the
+app reveals the current selection instead. Applying a density change also keeps
+the selected thread in view.
+
+Saving Mail applies notifications and the
 undo delay for future sends. A running sync worker uses the new history window
 on its next start. Changing this window does not trigger a full sync.
 
@@ -262,6 +277,9 @@ accent = "indigo"
 initials = true
 cache_days = 30
 notifications = true
+
+[signatures]
+"me@example.org" = "Regards,\nSam"
 ```
 
 - `send_undo_seconds` accepts integers from 0 to 300. Zero adds no undo delay. The setting
@@ -325,3 +343,92 @@ nothing. Wait for loading to finish before sending or closing the draft.
 Each saved draft contains its own copy of the selected bytes. A forward
 includes the original message's visible files when all are available.
 Replies start without attachments. Verify the list before sending.
+
+## Saved searches (M8)
+
+Press ⌘S or click **Save** beside a query to name it. Choose a unique name
+of 1–80 characters in the current mailbox. Names ignore surrounding spaces
+and compare in lowercase. Escape cancels. In the mailbox or reader, press
+⇧⌘S, click the bookmark, or choose **Saved searches** from ⌘K. Use j/k or
+the arrow keys and press Enter, or click a name to run the query. Delete
+or Backspace asks for confirmation. Escape cancels that confirmation.
+
+The app reads saved searches only when you open the dialog. Running a saved
+query uses the same local and online search as manual submission. The app
+can send the query to Gmail when online. Deletion leaves open results alone.
+
+A private JSON file beside the mailbox database contains name/query pairs
+in plain text. The filename includes a digest of the account scope. Ownerless
+fixtures append `.saved-searches.json` to their database path. All accounts
+uses the exact set of participating addresses. Changing the set shows a
+separate list, and returning to the same set restores its list. Saved queries
+remain on disk with the local cache when signing out. Files over 512 KiB,
+malformed data and symlinks are refused.
+
+## Vim body motions (M10)
+
+Press Esc while editing the message body to enter Normal mode. The header
+shows the line and grapheme column, both starting at one. A steady caret
+marks the insertion point. Press `i` to resume there. A second Esc closes
+the composer and keeps the draft.
+
+- `h` and `l` move by grapheme within a line. `j` and `k` move by logical
+  line and remember the desired column across short lines. Soft wraps
+  stay on the same line.
+- `0`, `^` and `$` move to the start, first nonblank or last character of
+  the line. `w`, `b` and `e` navigate word starts and ends. Letters, digits
+  and underscores form words. Punctuation forms separate runs.
+- `gg` and `G` go to the first nonblank of the first and last lines.
+  Counts work with movement, including `3j`, `2w`, `4gg` and `4G`.
+- `a` starts typing after the current grapheme. `I` and `A` start typing
+  at the first nonblank and after the last character of the line.
+- Motions leave draft text untouched. Existing composer commands still
+  apply, including `dd` for draft discard confirmation. The Gmail preset
+  retains its original Escape behavior.
+
+See [keymap](../keymap/README.md#composer-body-motions-m10) for overrides
+and the new `gg` prefix.
+
+## Local snooze (M11)
+
+Press `B` in the Inbox list or reader, choose **Snooze** from the palette,
+or click the clock in the Inbox header. Use 1 for an hour, 2 for tomorrow
+at 09:00 local time or 3 for seven days. The dialog shows the target times.
+Use j/k or the arrows and Enter, or click a choice. Escape cancels. This
+affects only the current thread, including when other rows are marked.
+
+Open **Snoozed** with `gz`, the palette or **View Snoozed** inside the clock
+dialog. The list shows the wake time beside each thread. Press `B`, choose
+**Unsnooze** from the palette or click the clock to return the selected
+thread early. Use `gi` to return to Inbox. Opening a thread still follows the
+usual read policy.
+
+Snooze applies only to this Mac. It changes neither Gmail labels nor search
+results. Inbox and Snoozed both use current Inbox membership, so an archived
+thread stays archived when the deadline passes. All accounts uses the
+thread's owning mailbox. Wake times are fixed instants and survive restart.
+The app checks deadlines while running and when loading the mailbox.
+
+A private `.snoozes.json` file beside each mailbox database holds the owner
+address, thread IDs and deadlines in plain text. The file stays with the
+cache on sign-out. Invalid, symlinked, oversized (over 1 MiB) or mismatched
+files are refused. Expired entries are ignored and pruned on the next edit.
+
+## Rich-text composition (M12)
+
+In the message body, press ⌘B for bold, ⌘I for italic or ⌘U for underline.
+Select text first to restyle it, or enable a style and start typing. Use
+⌘\ or **Clear formatting** to remove all three styles from the selection
+or to continue typing in plain text. The toolbar shows the current marks.
+Both keyboard presets use these shortcuts while typing in the body.
+In Vim Normal mode, press i to resume editing before formatting.
+
+The body editor accepts only these three inline styles. Pasted links,
+colors and other decorations lose their styling. Drafts retain the text
+and formatting together, including when reopening after undoing a send.
+The local signature remains plain text when inserted.
+
+With formatting, the app sends a plain-text fallback and an HTML alternative.
+Clearing all marks returns to plain-text mail. Existing Gmail drafts that
+contain other HTML or have been rewritten by another editor can lose their
+formatting on import. Check the draft before sending it.

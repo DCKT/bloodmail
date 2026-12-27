@@ -142,6 +142,7 @@ impl From<Vec<(Cursor, bool)>> for MailboxIndex {
 
 /// Loads the Inbox unread set or the ordered keys for a selected mailbox.
 pub(crate) fn load_mailbox_in_background(
+    indexed: bool,
     path: std::path::PathBuf,
     handle: AppHandle<State>,
     mailbox: crate::state::MailboxView,
@@ -157,7 +158,7 @@ pub(crate) fn load_mailbox_in_background(
         .name("rune-mail-mailbox".into())
         .spawn(move || {
             let loaded = Store::open_readonly(&path).and_then(|db| {
-                if mailbox == crate::state::MailboxView::Inbox {
+                if !indexed {
                     db.unread_thread_ids(mailbox.scope()).map(Snapshot::Inbox)
                 } else {
                     db.mailbox_index(mailbox.scope())
@@ -313,6 +314,7 @@ pub fn build_state(handle: AppHandle<State>) -> State {
         let reader = Store::open_readonly(&path).ok();
         let mut s = State::new(reader, None, Sync::Local, keys);
         s.settings = loaded.settings;
+        s.signatures = loaded.signatures;
         s.settings_path = crate::settings::Settings::path(offline);
         s.settings_error = loaded.diagnostic;
         s.db_path = Some(path.clone());
@@ -328,12 +330,18 @@ pub fn build_state(handle: AppHandle<State>) -> State {
             }
             Err(error) => s.notice = Some(format!("draft storage unavailable: {error}")),
         }
-        s.start_mailbox_load();
+        s.load_snoozes();
+        if s.uses_mailbox_index() {
+            s.reload_list();
+        } else {
+            s.start_mailbox_load();
+        }
         load_correspondents_in_background(path, handle, None);
         return s;
     }
     let mut s = State::new(None, None, Sync::Starting, keys);
     s.settings = loaded.settings;
+    s.signatures = loaded.signatures;
     s.settings_path = crate::settings::Settings::path(offline);
     s.settings_error = loaded.diagnostic;
     s.db_path = Some(path.clone());

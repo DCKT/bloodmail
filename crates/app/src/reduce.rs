@@ -23,6 +23,8 @@ pub const MAX_BODY_REQUESTS: usize = 4;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     ScrollList(String),
+    CaptureListOffset,
+    RestoreListOffset(f32),
     ShiftListRows(i64),
     ScrollReaderBy(f32),
     ScrollReaderTop,
@@ -94,6 +96,8 @@ pub enum Effect {
     /// Focus the label picker's filter field.
     FocusPicker,
     FocusSearch,
+    FocusSavedName,
+    FocusSignature,
     RunSearch {
         generation: u64,
         query: String,
@@ -104,6 +108,7 @@ pub enum Effect {
         query: String,
     },
     CancelRemoteSearch,
+    RevealBodyCaret,
     FocusComposer(crate::compose::Field),
     Blur,
     Quit,
@@ -136,8 +141,8 @@ fn direct_view_name(line: &str) -> Option<&str> {
 }
 
 impl State {
-    fn uses_mailbox_index(&self) -> bool {
-        self.unified.enabled || self.mailbox != MailboxView::Inbox
+    pub(crate) fn uses_mailbox_index(&self) -> bool {
+        self.snoozes.indexed || self.unified.enabled || self.mailbox != MailboxView::Inbox
     }
 
     // ---- listing window -------------------------------------------------
@@ -338,6 +343,8 @@ impl State {
     }
 
     pub(crate) fn reset_mailbox_scope(&mut self, mailbox: MailboxView) -> Vec<Effect> {
+        self.load_snoozes();
+        self.search.saved = None;
         self.bodies.clear();
         self.undo_history.clear();
         self.undo_groups.clear();
@@ -385,7 +392,7 @@ impl State {
             self.sel_hint = 0;
             self.marked.clear();
             self.reload_list();
-            if self.mailbox == MailboxView::Inbox && !self.unified.enabled {
+            if !self.uses_mailbox_index() {
                 self.unread_stale = false;
                 if !self.start_mailbox_load() {
                     self.load_unread_sync();
@@ -512,6 +519,7 @@ impl State {
             return true;
         }
         crate::boot::load_mailbox_in_background(
+            self.uses_mailbox_index(),
             path.clone(),
             handle.clone(),
             self.mailbox.clone(),
@@ -523,6 +531,13 @@ impl State {
     pub(crate) fn install_mailbox_index(&mut self, snapshot: crate::boot::MailboxIndex) {
         self.mailbox_index_pending = false;
         self.unread_failed = false;
+        let mut snapshot = snapshot;
+        if matches!(self.mailbox, MailboxView::Inbox | MailboxView::Snoozed) {
+            snapshot
+                .cursors
+                .retain(|c| self.in_snooze_scope(&c.thread_id));
+            snapshot.unread.retain(|id| self.in_snooze_scope(id));
+        }
         self.mailbox_index = snapshot.cursors;
         self.unread_ids = Some(snapshot.unread);
         self.total = self.mailbox_index.len();
@@ -2012,6 +2027,8 @@ impl State {
             Action::PageUp if reader => vec![Effect::ScrollReaderBy(-(n as f32) * vp * 0.9)],
             Action::Top if reader => vec![Effect::ScrollReaderTop],
             Action::Bottom if reader => vec![Effect::ScrollReaderBottom],
+            Action::Snooze if !repeat => self.toggle_snooze(),
+            Action::GoSnoozed => self.show_mailbox(MailboxView::Snoozed),
             Action::GoInbox => self.show_mailbox(MailboxView::Inbox),
             Action::GoStarred => self.show_mailbox(MailboxView::Starred),
             Action::GoSent => self.show_mailbox(MailboxView::Sent),
@@ -2137,6 +2154,9 @@ impl State {
             }
             Action::GoDrafts => self.show_drafts(),
             Action::Search => self.open_search(),
+            Action::SaveSearch | Action::SavedSearches if !repeat => {
+                self.open_saved_searches(action == Action::SaveSearch)
+            }
             Action::Undo if self.undo_send() => vec![],
             Action::Undo => self.undo_last(),
             _ => {
@@ -2152,6 +2172,8 @@ impl State {
     /// A click on a row: opens that thread in either pane.
     pub fn click_thread(&mut self, id: &str) -> Vec<Effect> {
         if self.account.blocks_mail()
+            || self.snoozes.dialog.is_some()
+            || self.search.saved.is_some()
             || self.attachments.is_some()
             || self.listing_index_of(id).is_none()
             || self.palette.is_some()
@@ -2202,18 +2224,27 @@ impl State {
             };
             return (!key.mods().cmd, effects);
         }
+        if self.snoozes.dialog.is_some() {
+            return (true, self.snooze_key(key, repeat));
+        }
+        if self.search.saved.is_some() {
+            return self.saved_search_key(key, repeat);
+        }
         if self.attachments.is_some() {
             self.attachment_key(key, repeat);
             return (!key.mods().cmd, vec![]);
         }
-        if self.settings_panel.is_some() {
+        if let Some(panel) = &self.settings_panel {
+            if panel.editing_signature()
+                && !matches!(key.code(), keymap::Code::Esc | keymap::Code::Tab)
+                && !(key.mods().cmd && key.code() == keymap::Code::Enter)
+            {
+                return (false, vec![]);
+            }
             return (true, self.settings_key(key, repeat));
         }
         if key.mods().cmd && key.code() == keymap::Code::Char(',') && self.mailbox_idle() {
-            if !repeat {
-                self.open_settings();
-            }
-            return (true, vec![]);
+            return (true, if repeat { vec![] } else { self.open_settings() });
         }
         if self.help {
             return self.help_key(key, repeat);
@@ -2280,8 +2311,16 @@ impl State {
         if let Some(fx) = self.draft_key(key, at_ms, repeat) {
             return (true, fx);
         }
+        // An explicit 1G targets the first line, while bare G means the last.
+        let counted =
+            self.engine.pending().1.is_some() && self.engine.deadline().is_none_or(|t| at_ms < t);
         match self.engine.feed(self.mode, self.ctx(), key, at_ms) {
             Outcome::Action { action, count } => {
+                let action = if counted && action == Action::BodyLastLine {
+                    Action::BodyFirstLine
+                } else {
+                    action
+                };
                 self.writing.discard_prefix = None;
                 (true, self.apply_action(action, count, repeat))
             }
@@ -2299,6 +2338,7 @@ impl State {
 
     /// Called from the poll hook; true when a pending sequence timed out.
     pub fn tick(&mut self, at_ms: u64) -> bool {
+        self.check_body_formatting(at_ms);
         let discard_expired = self
             .writing
             .discard_prefix

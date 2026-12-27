@@ -22,7 +22,31 @@ impl Accent {
     }
 }
 
+#[derive(PartialEq)]
+struct Listing {
+    epoch: u64,
+    total: usize,
+    selected: Option<String>,
+    index: Option<usize>,
+    height: f32,
+}
+
+impl Listing {
+    fn current(s: &State) -> Self {
+        Self {
+            epoch: s.listing_epoch,
+            total: s.listing_total(),
+            selected: s.listing_selected().map(str::to_owned),
+            index: s.selected_index(),
+            height: s.list_h.get(),
+        }
+    }
+}
+
 pub(crate) struct Panel {
+    signature: Option<(String, rune::TextEdit)>,
+    viewport: Option<(Listing, f32)>,
+    previewed_density: bool,
     original: Settings,
     mail: Settings,
     typing: bool,
@@ -89,6 +113,7 @@ impl Choice {
 #[derive(Clone, Copy)]
 enum Action {
     Focus(usize),
+    Clear,
     MakeDefault,
     Alerts(bool),
     Step(usize, i32),
@@ -102,7 +127,8 @@ const ALERTS: usize = GROUPS.len();
 const UNDO: usize = ALERTS + 1;
 const CACHE: usize = UNDO + 1;
 const DEFAULT_APP: usize = CACHE + 1;
-const ROWS: usize = DEFAULT_APP + 1;
+const SIGNATURE: usize = DEFAULT_APP + 1;
+const ROWS: usize = SIGNATURE + 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum DefaultApp {
@@ -156,6 +182,10 @@ impl DefaultApp {
 }
 
 impl Panel {
+    pub(crate) fn editing_signature(&self) -> bool {
+        self.focus == SIGNATURE && self.signature.is_some()
+    }
+
     fn number(&mut self, row: usize) -> (&mut u32, u32, u32) {
         match row {
             UNDO => (&mut self.mail.send_undo_seconds, 0, MAX_SEND_UNDO_SECONDS),
@@ -174,15 +204,33 @@ impl State {
             && !self.account.blocks_mail()
             && self.picker.is_none()
             && self.palette.is_none()
+            && self.snoozes.dialog.is_none()
+            && self.search.saved.is_none()
             && self.search.prompt.is_none()
             && self.writing.decision.is_none()
             && self.writing.editor.is_none()
             && !self.writing.drafts
     }
-    pub(crate) fn open_settings(&mut self) {
+    pub(crate) fn remember_list_offset(&mut self, offset: f32) {
+        let listing = Listing::current(self);
+        if let Some(panel) = self.settings_panel.as_mut()
+            && !panel.previewed_density
+        {
+            panel.viewport = Some((listing, offset));
+        }
+    }
+
+    pub(crate) fn open_settings(&mut self) -> Vec<Effect> {
         if self.mailbox_idle() {
             self.engine.reset();
+            let signature = self.signature_owner(None).map(|owner| {
+                let text = self.signatures.get(&owner).cloned().unwrap_or_default();
+                (owner, rune::TextEdit::new(text))
+            });
             self.settings_panel = Some(Panel {
+                signature,
+                viewport: None,
+                previewed_density: false,
                 original: self.settings,
                 mail: self.settings,
                 typing: false,
@@ -190,7 +238,9 @@ impl State {
                 error: false,
                 default_app: DefaultApp::current(),
             });
+            return vec![Effect::CaptureListOffset];
         }
+        vec![]
     }
     pub(crate) fn settings_key(&mut self, key: Key, repeat: bool) -> Vec<Effect> {
         let Some(panel) = self.settings_panel.as_mut() else {
@@ -198,10 +248,12 @@ impl State {
         };
         let group = panel.focus;
         let action = match key.code() {
+            Code::Enter if group == SIGNATURE && key.mods().cmd && !repeat => Action::Save,
             Code::Tab if key.mods().shift => Action::Focus((group + ROWS - 1) % ROWS),
             _ if !key.mods().is_none() => return vec![],
             Code::Up | Code::Char('k') => Action::Focus((group + ROWS - 1) % ROWS),
             Code::Down | Code::Char('j') | Code::Tab => Action::Focus((group + 1) % ROWS),
+            Code::Char('s') => Action::Focus(SIGNATURE),
             Code::Char('[') => Action::Focus(0),
             Code::Char(']') => Action::Focus(ALERTS),
             Code::Space if group == ALERTS => Action::Alerts(!panel.mail.notifications),
@@ -247,12 +299,17 @@ impl State {
             }
             Code::Enter if !repeat => Action::Save,
             Code::Esc if !repeat => Action::Cancel,
-            Code::Char('r') => Action::Reset,
+            Code::Char('r') if group != SIGNATURE => Action::Reset,
             _ => return vec![],
         };
         self.customize(action)
     }
     fn customize(&mut self, action: Action) -> Vec<Effect> {
+        let active = if matches!(action, Action::Save) {
+            self.signature_owner(None)
+        } else {
+            None
+        };
         let Some(panel) = self.settings_panel.as_mut() else {
             return vec![];
         };
@@ -265,7 +322,18 @@ impl State {
                     panel.default_app.request(handle);
                 }
             }
-            Action::Focus(index) => panel.focus = index,
+            Action::Focus(index) => {
+                panel.focus = index;
+                if panel.editing_signature() {
+                    return vec![Effect::FocusSignature];
+                }
+            }
+            Action::Clear => {
+                if let Some((_, edit)) = &mut panel.signature {
+                    *edit = rune::TextEdit::new("");
+                    return vec![Effect::FocusSignature];
+                }
+            }
             Action::Alerts(enabled) => {
                 panel.focus = ALERTS;
                 panel.mail.notifications = enabled;
@@ -301,7 +369,17 @@ impl State {
             }
             Action::Cancel => {
                 self.settings = panel.original;
+                let viewport = panel.viewport.take();
+                let previewed = panel.previewed_density;
                 self.settings_panel = None;
+                if previewed {
+                    if let Some((listing, y)) = viewport
+                        && listing == Listing::current(self)
+                    {
+                        return vec![Effect::RestoreListOffset(y)];
+                    }
+                    return self.reveal_after_preview();
+                }
             }
             Action::Save => {
                 let next = Settings {
@@ -310,13 +388,39 @@ impl State {
                     cache_days: panel.mail.cache_days,
                     ..self.settings
                 };
+                let change = panel.signature.as_ref().and_then(|(owner, edit)| {
+                    let original = self.signatures.get(owner).map_or("", String::as_str);
+                    (original != edit.text).then_some(crate::settings::SignatureChange {
+                        owner,
+                        original,
+                        text: &edit.text,
+                    })
+                });
+                if change
+                    .as_ref()
+                    .is_some_and(|c| Some(c.owner) != active.as_deref() || c.text.contains('\0'))
+                {
+                    panel.error = true;
+                    return vec![];
+                }
                 if let Some(path) = &self.settings_path {
-                    match next.save_changes(path, panel.original) {
-                        Ok(diagnostic) => self.settings_error = diagnostic,
+                    match next.save_changes(path, panel.original, change) {
+                        Ok(loaded) => {
+                            self.settings_error = loaded.diagnostic;
+                            self.signatures = loaded.signatures;
+                        }
                         Err(()) => {
                             panel.error = true;
                             return vec![];
                         }
+                    }
+                } else if let Some(change) = change {
+                    let owner = change.owner.to_owned();
+                    let text = change.text.to_owned();
+                    if text.trim().is_empty() {
+                        self.signatures.remove(&owner);
+                    } else {
+                        self.signatures.insert(owner, text);
                     }
                 }
                 if next.send_undo_seconds != panel.original.send_undo_seconds {
@@ -332,16 +436,27 @@ impl State {
                 if next.notifications && !panel.original.notifications {
                     crate::notifications::check_permission(true);
                 }
+                let previewed = panel.previewed_density;
                 self.settings = next;
                 self.settings_panel = None;
+                if previewed {
+                    return self.reveal_after_preview();
+                }
             }
         }
-        if before != self.settings.density
-            && let Some(id) = self.listing_selected()
-        {
-            return vec![Effect::ScrollList(id.into())];
+        if before != self.settings.density {
+            if let Some(panel) = self.settings_panel.as_mut() {
+                panel.previewed_density = true;
+            }
+            return self.reveal_after_preview();
         }
         vec![]
+    }
+
+    fn reveal_after_preview(&self) -> Vec<Effect> {
+        self.listing_selected()
+            .map(|id| vec![Effect::ScrollList(id.into())])
+            .unwrap_or_default()
     }
 }
 
@@ -517,9 +632,14 @@ pub(crate) fn overlay(
                 .font(TextStyle::new(21., 700.))
                 .color(t.text),
         );
-    let mail = panel.focus >= ALERTS;
+    let signature = panel.focus == SIGNATURE;
+    let mail = (ALERTS..SIGNATURE).contains(&panel.focus);
     let mut tabs = row().w_full().gap(4.).padding(4.).radius(11.).fill(t.bg);
-    for (label, index, active) in [("Appearance", 0, !mail), ("Mail", ALERTS, mail)] {
+    for (label, index, active) in [
+        ("Appearance", 0, !mail && !signature),
+        ("Mail", ALERTS, mail),
+        ("Signature", SIGNATURE, signature),
+    ] {
         tabs = tabs.child(
             button(
                 label,
@@ -533,7 +653,52 @@ pub(crate) fn overlay(
         );
     }
     dialog = dialog.child(tabs.role("tablist").label("Settings sections"));
-    if mail {
+    if signature {
+        if let Some((owner, edit)) = &panel.signature {
+            dialog = dialog
+                .child(
+                    text(owner.clone())
+                        .key("signature-owner")
+                        .font(type_::BODY)
+                        .color(t.text)
+                        .truncate(),
+                )
+                .child(
+                    text("Added to new mail, replies and forwards. Leave blank for no signature.")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .wrap(),
+                )
+                .child(
+                    col()
+                        .key("signature-scroll")
+                        .w_full()
+                        .h(146.)
+                        .padding(8.)
+                        .radius(8.)
+                        .fill(t.bg)
+                        .scroll(rune::ScrollSpec::default())
+                        .child(
+                            rune::text_input(edit, type_::BODY)
+                                .key("signature-input")
+                                .label("Signature")
+                                .w_full()
+                                .return_inserts_newline(true)
+                                .on_edit_opt(|s: &mut State| {
+                                    Some(&mut s.settings_panel.as_mut()?.signature.as_mut()?.1)
+                                }),
+                        ),
+                );
+        } else {
+            dialog = dialog.child(
+                text("Select an individual mailbox with a known address to edit its signature.")
+                    .key("signature-unavailable")
+                    .font(type_::BODY)
+                    .color(t.text)
+                    .wrap(),
+            );
+        }
+    } else if mail {
         dialog = dialog.child(mail_options(panel, t, accent));
     } else {
         for (i, (label, choices)) in GROUPS.iter().enumerate() {
@@ -592,8 +757,10 @@ pub(crate) fn overlay(
         .child(
             text(if panel.error {
                 "Couldn’t save. Check settings.toml and folder permissions."
+            } else if panel.editing_signature() {
+                "↵  New line     Tab  Next tab     Esc  Cancel     ⌘↵  Apply"
             } else {
-                "[ ]  Tabs     ↑ ↓  Move     ← →  Change     Esc  Cancel     ↵  Apply"
+                "[ ]  Tabs     s  Signature     ↑ ↓  Move     ← →  Change     Esc  Cancel     ↵  Apply"
             })
             .key("appearance-hint")
             .color(if panel.error {
@@ -608,7 +775,8 @@ pub(crate) fn overlay(
             row()
                 .w_full()
                 .gap(8.)
-                .child(button("Reset tab", t.text_secondary, t.card, Action::Reset))
+                .children((!signature).then(||button("Reset tab", t.text_secondary, t.card, Action::Reset)))
+                .children(panel.editing_signature().then(||button("Clear", t.text_secondary, t.card, Action::Clear)))
                 .child(rune::el().grow(1.))
                 .child(button("Cancel", t.text, t.control_off, Action::Cancel))
                 .child(button(
@@ -628,4 +796,62 @@ pub(crate) fn overlay(
         .center()
         .fill(Color::BLACK.alpha(0.28))
         .child(dialog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{Keys, Sync};
+
+    #[test]
+    fn unavailable_signature_does_not_reset_mail() {
+        let mut s = State::new(None, None, Sync::Local, Keys::defaults());
+        s.settings.cache_days = 117;
+        s.open_settings();
+        s.settings_key(Key::char('s'), false);
+        s.settings_key(Key::char('r'), false);
+        let panel = s.settings_panel.as_ref().unwrap();
+        assert_eq!(panel.focus, SIGNATURE);
+        assert!(panel.signature.is_none());
+        assert_eq!(panel.mail.cache_days, 117);
+    }
+
+    #[test]
+    fn density_cancel_restores_only_the_original_listing_position() {
+        let mut s = State::new(None, None, Sync::Local, Keys::defaults());
+        s.selected = Some("initial".into());
+        let preview = |s: &mut State| {
+            assert_eq!(s.open_settings(), vec![Effect::CaptureListOffset]);
+            s.remember_list_offset(128.5);
+            s.customize(Action::Select(2, D(Density::Compact)));
+        };
+
+        preview(&mut s);
+        s.customize(Action::Select(2, D(Density::Comfortable)));
+        assert_eq!(
+            s.customize(Action::Cancel),
+            vec![Effect::RestoreListOffset(128.5)]
+        );
+
+        preview(&mut s);
+        s.selected = Some("next".into());
+        assert_eq!(
+            s.customize(Action::Cancel),
+            vec![Effect::ScrollList("next".into())]
+        );
+
+        preview(&mut s);
+        s.total += 1;
+        assert_eq!(
+            s.customize(Action::Cancel),
+            vec![Effect::ScrollList("next".into())]
+        );
+
+        preview(&mut s);
+        s.listing_epoch += 1;
+        assert_eq!(
+            s.customize(Action::Cancel),
+            vec![Effect::ScrollList("next".into())]
+        );
+    }
 }

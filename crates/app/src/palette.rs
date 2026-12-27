@@ -51,6 +51,7 @@ pub struct Palette {
 
 const VIEWS: &[MailboxView] = &[
     MailboxView::Inbox,
+    MailboxView::Snoozed,
     MailboxView::Starred,
     MailboxView::Sent,
     MailboxView::AllMail,
@@ -276,6 +277,36 @@ impl State {
         }
         if source != Source::Labels {
             if open {
+                if source == Source::Palette && !self.writing.drafts {
+                    if self.search.results.is_none()
+                        && matches!(self.mailbox, MailboxView::Inbox | MailboxView::Snoozed)
+                    {
+                        add(
+                            if self.mailbox == MailboxView::Inbox {
+                                "Snooze"
+                            } else {
+                                "Unsnooze"
+                            },
+                            "Command",
+                            &[],
+                            Target::Action(Action::Snooze),
+                        );
+                    }
+                    add(
+                        "Saved searches",
+                        "Command",
+                        &[],
+                        Target::Action(Action::SavedSearches),
+                    );
+                    if self.search.results.is_some() {
+                        add(
+                            "Save search",
+                            "Command",
+                            &[],
+                            Target::Action(Action::SaveSearch),
+                        );
+                    }
+                }
                 for &(title, action) in MAIL_COMMANDS {
                     if !self.writing.drafts
                         || matches!(action, Action::Compose | Action::Help | Action::Undo)

@@ -249,3 +249,95 @@ fn attachments_use_the_selected_mailbox_even_when_ids_and_names_match() {
     assert_eq!(bytes, B.as_bytes());
     stop(&s);
 }
+
+#[test]
+fn signatures_follow_the_selected_mailto_sender_and_preserve_prefill() {
+    use crate::compose::Field;
+    for signed in [true, false] {
+        let (_d, mut s) = setup();
+        s.signatures.insert(A.into(), "Alpha".into());
+        if signed {
+            s.signatures.insert(B.into(), "Beta".into());
+        }
+        assert!(s.signature_owner(None).is_none());
+        s.open_mailto("mailto:recipient@example.org?subject=Review&body=caf%C3%A9");
+        s.choose_completion_target(crate::palette::Target::ComposeFrom(B.into()));
+        let editor = s.writing.editor.as_ref().unwrap();
+        assert_eq!(
+            editor.draft.body,
+            if signed {
+                "café\n\n-- \nBeta"
+            } else {
+                "café"
+            }
+        );
+        assert_eq!(editor.edit(Field::Body).focus, "café".len());
+        stop(&s);
+    }
+}
+
+#[test]
+fn signatures_precede_the_secondary_mailbox_quote_once() {
+    use crate::compose::Field;
+    for action in [Action::Reply, Action::ReplyAll, Action::Forward] {
+        let (_d, mut s) = setup();
+        s.signatures.insert(A.into(), "Alpha".into());
+        s.signatures.insert(B.into(), "Beta".into());
+        s.handle_key(keymap::Key::char('j'), 1000, false);
+        s.apply_action(action, 1, false);
+        let editor = s.writing.editor.take().unwrap();
+        assert!(editor.draft.body.starts_with("\n\n-- \nBeta\n\n"));
+        assert!(editor.draft.body.contains("quote "));
+        assert_eq!(editor.edit(Field::Body).focus, 0);
+        let draft = editor.draft;
+        s.signatures.insert(B.into(), "Changed".into());
+        s.begin_composer(draft.clone(), Field::Body, false);
+        assert_eq!(s.writing.editor.as_ref().unwrap().draft.body, draft.body);
+        stop(&s);
+    }
+}
+
+#[test]
+fn signature_for_forwarded_files_uses_the_captured_sender() {
+    use crate::compose::Field;
+    let (_d, mut s) = setup_with_attachment(true);
+    s.signatures.insert(A.into(), "Alpha".into());
+    s.signatures.insert(B.into(), "Beta".into());
+    let db = s.mailbox_store(Some(B)).unwrap();
+    let message = db
+        .get_thread("t00000")
+        .unwrap()
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.id == "t00000-2")
+        .unwrap();
+    let raw = db.get_raw(&message.id).unwrap().unwrap();
+    let mut draft = mail_core::Draft::forward(&message);
+    draft.attachments =
+        mail_core::mime::forward_attachments(&raw, &message.body.unwrap().attachment_names)
+            .unwrap();
+    // Mirror the forward worker completion after decoding the captured message.
+    assert!(s.set_writing_owner(Some(B.into())));
+    s.begin_composer(draft.clone(), Field::To, true);
+    let editor = s.writing.editor.as_ref().unwrap();
+    assert_eq!(editor.draft.body, format!("\n\n-- \nBeta{}", draft.body));
+    assert!(!draft.attachments.is_empty());
+    assert_eq!(editor.draft.attachments, draft.attachments);
+    stop(&s);
+}
+
+#[test]
+fn signature_only_new_mail_still_requires_a_recipient() {
+    use crate::compose::Field;
+    let (_d, mut s) = setup();
+    s.signatures.insert(B.into(), "Beta".into());
+    s.compose_from(B.into());
+    let editor = s.writing.editor.as_ref().unwrap();
+    assert_eq!(editor.draft.body, "\n\n-- \nBeta");
+    assert_eq!(editor.edit(Field::Body).focus, 0);
+    s.send_composer();
+    assert_eq!(s.notice.as_deref(), Some("Add a recipient before sending"));
+    assert!(s.writing.editor.is_some());
+    stop(&s);
+}

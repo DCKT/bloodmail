@@ -1,0 +1,12 @@
+[
+  {"t":0.3,"type":"type","text":"gd","every":0.035},
+  {"t":0.87,"type":"key","name":"Enter"},
+  {"t":1.42,"type":"key","name":"Escape"},
+  {"t":1.97,"type":"type","text":"gg0w","every":0.035},
+  {"t":2.61,"type":"type","text":"i","every":0.035},
+  {"t":3.15,"type":"mark","name":"insert"},
+  {"t":3.4,"type":"type","text":"X","every":0.035},
+  {"t":3.93,"type":"mark","name":"edited"},
+  {"t":4.18,"type":"key","name":"Escape"},
+  {"t":4.73,"type":"key","name":"Escape"}
+]

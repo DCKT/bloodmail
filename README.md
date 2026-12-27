@@ -98,6 +98,8 @@ Most used bindings (full table in [docs/DESIGN.md](docs/DESIGN.md#default-bindin
 | Archive / trash | `a` / `dd` | `e` / `#` |
 | Reply / reply all / forward | `r` / `R` / `F` | `r` / `a` / `f` |
 | Compose / search | `c` / `/` | `c` / `/` |
+| Snooze or return early / open Snoozed | `B` / `gz` | `B` / `gz` |
+| Save search / open saved searches | `⌘S` / `⇧⌘S` | `⌘S` / `⇧⌘S` |
 | Attach files in the composer | `⇧⌘A` | `⇧⌘A` |
 | Open Drafts | `gd` | `gd` |
 | Send | `⌘↩` or `:wq` | `⌘↩` |
@@ -109,11 +111,27 @@ Most used bindings (full table in [docs/DESIGN.md](docs/DESIGN.md#default-bindin
 
 In an open thread, press `A` or click the attachment count. Select a cached file with `j` / `k` or the arrow keys. Press Enter or Space to preview a PDF, PNG, JPEG or UTF-8 text file with Quick Look. Press `s` to save to Downloads and Esc to return to the thread. [Received attachments](crates/app/README.md#received-attachments) work offline.
 
+In the message body, select text and use `⌘B` for bold, `⌘I` for italic or `⌘U` for underline. Use `⌘\` to clear formatting. The toolbar provides the same controls. You can also toggle a style before typing. Formatted messages include a plain-text copy. Messages without formatting remain plain text.
+
+In the Vim preset, press Esc in the message body to navigate. Use `h j k l` for characters and lines, `w b e` for words, `0 ^ $` for line positions and `gg` / `G` for the first or last line. Counts work too. For example, `3j` moves down three lines and `12G` jumps to line 12. Press `i` to type at the caret, `a` to type after it, `I` to insert before the first nonblank character or `A` to append to the line. A second Esc closes and keeps the draft. **`dd` still asks to discard the entire draft.**
+
+To add a signature, open an individual mailbox and choose **Settings → Signature**. Type your sign-off and press `⌘Enter` to save. **Clear** followed by **Save** disables it. In All accounts, the signature follows the sender. New messages, replies and forwards include the signature as editable text. Existing drafts keep their original text.
+
+The app stores signatures and mailbox addresses as plain text in the local settings file. Signing out leaves them on this Mac.
+
 In the composer, use **Attach files…** or `⇧⌘A` to add up to 100 files totaling 20 MiB. The draft keeps a copy of each file. Click **Remove** or use `⌘K` and search for **Remove file**. Forwarding includes the selected message’s visible attachments. Replies start without files.
 
 Press `⌘K` to find a view, label or command. Use the arrow keys to select a suggestion, Enter to confirm and Escape to cancel. Choose **Trash** or **Spam** to browse those folders. In Vim, `:view Trash` opens Trash and `:trash` moves the selected mail there.
 
 Press `/` in the list or reader, type a query such as `from:alice is:unread`, and press Enter. The app searches cached mail and, when online, sends the submitted query to Gmail. It shows up to 200 local matches first and appends additional matches marked **Gmail**. Online search considers up to 50 distinct Gmail threads across four pages. Esc cancels the prompt or leaves the results list. Offline mode and the `rmail search` CLI use only the cache.
+
+In Inbox, press `B` or click the clock to snooze the selected conversation on this Mac. Choose a time or press Esc to cancel. Open **Snoozed** with `gz` to see return times. Press `B` there to return a conversation early.
+
+Snooze leaves Gmail labels unchanged. Search and All Mail still show the conversation. When it wakes, it returns to its usual position in Inbox if it still has the Inbox label. If the app was closed at the deadline, it checks again on launch.
+
+To save the current query, press `⌘S` or click **Save** beside the query. Enter a name and press Enter. Open **Saved searches** with `⇧⌘S`, the bookmark button or `⌘K`. Use `j` / `k` or the arrow keys to select a search. Press Enter to run it against current mail, or Delete and confirm to remove it.
+
+Names and queries stay in local files alongside the mailbox database, including after sign-out. Each mailbox has its own list. **All accounts** has a separate list for each combination of accounts. Running a saved search online sends the query to Gmail just like a typed search.
 
 To change presets for this session, press `⌘K` in the list or reader and choose **Switch to Gmail** or **Switch to Vim**. Vim also accepts `:set keymap=gmail`. Press `?` to see the current shortcuts, including your overrides. Page Up, Page Down, Home and End scroll help. Escape closes it.
 

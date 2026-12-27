@@ -1,0 +1,8 @@
+[
+  {"t":0.3,"type":"type","text":"gd","every":0.06},
+  {"t":0.87,"type":"key","name":"Enter"},
+  {"t":1.47,"type":"type","text":"hjkl0$^wbeGgaiIA","every":0.06},
+  {"t":2.88,"type":"mark","name":"typed"},
+  {"t":3.08,"type":"key","name":"Escape"},
+  {"t":3.68,"type":"mark","name":"escaped"}
+]

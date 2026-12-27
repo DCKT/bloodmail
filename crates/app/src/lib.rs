@@ -8,6 +8,8 @@ pub mod boot;
 pub mod build;
 pub mod compose;
 mod compose_files;
+mod compose_format;
+mod compose_motion;
 mod compose_view;
 pub mod dates;
 #[cfg(any(debug_assertions, feature = "tooling"))]
@@ -21,11 +23,13 @@ pub mod palette;
 pub mod reader;
 mod recipients;
 pub mod reduce;
+mod saved_search;
 pub mod search;
 #[cfg(any(debug_assertions, feature = "tooling"))]
 pub mod selftest;
 pub mod settings;
 mod settings_panel;
+mod snooze;
 pub mod state;
 pub mod surface;
 pub mod text;

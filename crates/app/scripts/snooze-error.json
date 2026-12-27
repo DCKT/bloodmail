@@ -1,0 +1,5 @@
+[
+  {"t":0.8,"type":"type","text":"B","every":0.035},
+  {"t":1.44,"type":"type","text":"1","every":0.035},
+  {"t":2.07,"type":"mark","name":"after"}
+]

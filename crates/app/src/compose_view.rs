@@ -40,6 +40,14 @@ fn field(s: &State, theme: &Theme, field: Field) -> El {
         .on_input_change(keys::composer_changed)
         .on_focus_change(move |s: &mut State, focused, _| s.focus_composer(field, focused));
     if field == Field::Body {
+        let input = if s.body_normal() {
+            input.text_highlight(
+                rune::TextHighlight::caret(editor.edit(field).focus, theme.text)
+                    .key("compose-caret"),
+            )
+        } else {
+            input
+        };
         col()
             .key("compose-body-scroll")
             .w_full()
@@ -169,6 +177,14 @@ pub fn composer(s: &State, theme: &Theme, dark: bool) -> El {
             .color(theme.text)
             .grow(1.0),
     );
+    if s.body_normal() {
+        header = header.child(
+            text(crate::compose_motion::position(editor.edit(Field::Body)))
+                .key("compose-position")
+                .font(type_::LABEL)
+                .color(theme.text_secondary),
+        );
+    }
     if let Some(owner) = s.writing.owner.as_deref().or(s.account.owner()) {
         header = header.child(
             text(owner.to_owned())
@@ -319,7 +335,12 @@ pub fn composer(s: &State, theme: &Theme, dark: bool) -> El {
             }
             pane = pane.child(rows);
         }
-        pane = pane.child(field(s, theme, Field::Body));
+        pane = pane
+            .child(crate::compose_format::toolbar(
+                editor.edit(Field::Body),
+                theme,
+            ))
+            .child(field(s, theme, Field::Body));
     }
     if let Some(dialog) = decision(s, theme) {
         pane = pane.child(dialog);

@@ -568,7 +568,11 @@ fn native_window_controls_have_room_in_the_app_headers() {
         let [title_x, _, title_width, _] = tree.rect("mailbox-title");
         let [settings_x, _, settings_width, _] = tree.rect("customize");
         assert!(title_x >= controls_end + 4.0);
-        assert!(title_x + title_width <= settings_x);
+        let [bookmark_x, _, bookmark_width, _] = tree.rect("saved-searches");
+        let [clock_x, _, clock_width, _] = tree.rect("snooze-button");
+        assert!(title_x + title_width <= clock_x);
+        assert!(clock_x + clock_width <= bookmark_x);
+        assert!(bookmark_x + bookmark_width <= settings_x);
         assert!(settings_x + settings_width <= pane_width);
         assert!(pane_width < width);
         if width < 600.0 {
@@ -585,6 +589,8 @@ fn native_window_controls_have_room_in_the_app_headers() {
     for (script, mark, dialog) in [
         ("appearance", "mark:preview", "appearance"),
         ("help", "mark:help-open", "help"),
+        ("save-search", "mark:name", "saved-dialog"),
+        ("snooze", "mark:picker", "snooze-dialog"),
     ] {
         let trees = run.exec(
             &[
@@ -633,8 +639,7 @@ fn offline_composer_persists_all_fields_and_drafts_reopens_after_restart() {
     assert_eq!(trees[1].mode(), "INSERT");
 }
 
-#[test]
-fn reply_all_types_above_the_quote() {
+fn reply_fixture() -> Run {
     let run = Run::new(4);
     let mut store = Store::open(&run.db).unwrap();
     let raw = b"From: Sender <sender@example.org>\r\nReply-To: Team <reply@example.org>\r\nTo: me@example.com, person@example.org\r\nCc: PERSON@example.org, cc@example.org\r\nMessage-ID: <test@example.org>\r\nSubject: Welcome to rune-mail\r\n\r\nquote body";
@@ -643,6 +648,12 @@ fn reply_all_types_above_the_quote() {
         .unwrap();
     drop(store);
 
+    run
+}
+
+#[test]
+fn reply_all_types_above_the_quote() {
+    let run = reply_fixture();
     let trees = run.play("compose-reply", &["prefilled", "written"]);
     assert!(trees[0].has("composer"));
     assert_eq!(trees[0].mode(), "INSERT");
@@ -918,8 +929,7 @@ fn switching_mailboxes_does_not_reuse_plain_reader_bodies_for_matching_ids() {
     );
 }
 
-#[test]
-fn unified_inbox_merges_colliding_ids_and_can_filter_by_account() {
+fn unified_fixture() -> (Run, &'static str, &'static str) {
     use mail_core::mime::ParsedMessage;
     use sha2::{Digest, Sha256};
 
@@ -951,6 +961,12 @@ fn unified_inbox_merges_colliding_ids_and_can_filter_by_account() {
             )
             .unwrap();
     }
+    (run, primary, secondary)
+}
+
+#[test]
+fn unified_inbox_merges_colliding_ids_and_can_filter_by_account() {
+    let (run, primary, secondary) = unified_fixture();
     let trees = run.exec(
         &[
             "--scene",
@@ -1170,8 +1186,7 @@ fn attachment_picker_pages_and_returns_to_the_same_reader() {
     assert!(trees[3].has("attachment-0"));
 }
 
-#[test]
-fn forwarding_removes_only_the_selected_file_and_preserves_the_rest_on_restart() {
+fn forward_fixture() -> Run {
     let run = Run::new(4);
     let raw = b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n\
         --test\r\nContent-Type: text/plain\r\n\r\nForward this\r\n\
@@ -1183,6 +1198,12 @@ fn forwarding_removes_only_the_selected_file_and_preserves_the_rest_on_restart()
         .unwrap()
         .set_body("t00000-2", &mail_core::mime::parse_raw(raw).unwrap(), raw)
         .unwrap();
+    run
+}
+
+#[test]
+fn forwarding_removes_only_the_selected_file_and_preserves_the_rest_on_restart() {
+    let run = forward_fixture();
     let trees = run.play("compose-files", &["forward", "removed"]);
     assert!(
         trees[0].has("compose-attach"),
@@ -1202,4 +1223,651 @@ fn forwarding_removes_only_the_selected_file_and_preserves_the_rest_on_restart()
     let trees = run.play("drafts", &["drafts", "reopened"]);
     assert_eq!(trees[1].text("compose-file-0"), "report.bin");
     assert!(!trees[1].has("compose-file-1"));
+}
+
+#[test]
+fn spacing_preview_cancel_restores_the_deep_inbox_viewport() {
+    let run = Run::new(500);
+    let path = run.dir.path().join("settings.toml");
+    for (density, original, preview) in [("comfortable", 64., 50.), ("compact", 50., 64.)] {
+        std::fs::write(&path, format!("density='{density}'\n")).unwrap();
+        let trees = run.exec_with_settings(
+            &["--script", &script_path("spacing-preview")],
+            &["base", "preview", "cancel", "pointer", "applied"],
+            &run.db,
+            &run.dir.path().join("no-keys.toml"),
+            Some(&path),
+        );
+        for (tree, height) in trees
+            .iter()
+            .zip([original, preview, original, original, preview])
+        {
+            assert_eq!(tree.pos(), "351/500");
+            let [_, top, _, viewport] = tree.rect("list-viewport");
+            let [_, y, _, h] = tree.rect("t00350");
+            assert_eq!(h, height);
+            assert!(y >= top && y + h <= top + viewport, "{density} row at {y}");
+        }
+        for i in [2, 3] {
+            assert!(!trees[i].has("appearance"));
+            assert_eq!(trees[i].y("t00350"), trees[0].y("t00350"));
+        }
+        assert!(!trees[4].has("appearance"));
+    }
+}
+
+#[test]
+fn saved_searches_survive_restart_and_rerun_against_new_mail() {
+    let run = Run::new(4);
+    let query = r#"subject:"Fresh arrival" is:unread"#;
+    let trees = run.play("save-search", &["empty", "name", "saved", "cancelled"]);
+    assert_eq!(trees[0].text("list-state"), "No local results");
+    assert_eq!(trees[1].text("saved-name"), "New arrivals");
+    for tree in &trees[2..] {
+        assert!(!tree.has("saved-dialog"));
+        assert_eq!(tree.text("search-query"), query);
+    }
+
+    fixture::add_new_mail(&run.db, NOW + 1000).unwrap();
+    let trees = run.play_preset(
+        "run-saved-search",
+        &[
+            "origin", "list", "results", "back", "confirm", "kept", "deleted",
+        ],
+        "preset='gmail'",
+    );
+    assert_eq!(trees[0].text("reader-subject"), run.subject("t00000"));
+    assert!(!trees[0].has("search-query"));
+    assert!(trees[1].all_text().contains("New arrivals"));
+    assert!(!trees[1].all_text().contains("Cancelled"));
+    assert_eq!(trees[2].text("search-query"), query);
+    assert_eq!(trees[2].pos(), "1/1");
+    assert!(trees[2].all_text().contains("Fresh arrival"));
+    assert_eq!(
+        trees[3].text("reader-subject"),
+        trees[0].text("reader-subject")
+    );
+    assert_eq!(trees[3].pos(), trees[0].pos());
+    assert!(trees[4].has("saved-confirm"));
+    assert!(trees[5].has("saved-run-0"));
+    assert!(!trees[6].has("saved-run-0"));
+    let trees = run.play("list-saved-searches", &["list", "closed"]);
+    assert!(trees[0].has("saved-dialog"));
+    assert!(!trees[0].has("saved-run-0"));
+    assert!(!trees[1].has("saved-dialog"));
+    assert_eq!(trees[1].pos(), "1/5");
+}
+
+#[test]
+fn saved_searches_stay_scoped_when_the_active_account_changes() {
+    let (run, primary, secondary) = unified_fixture();
+    let trees = run.exec(
+        &[
+            "--scene",
+            "unified-accounts",
+            "--script",
+            &script_path("saved-search-accounts"),
+        ],
+        &["single", "all", "results"],
+        &run.db,
+    );
+    assert_eq!(trees[0].text("status-account"), secondary);
+    assert!(trees[0].has("saved-dialog"));
+    assert!(!trees[0].all_text().contains("Across both"));
+    assert!(!trees[0].has("saved-run-0"));
+    assert_eq!(trees[1].text("status-account"), "All accounts");
+    assert!(trees[1].all_text().contains("Across both"));
+    assert_eq!(trees[2].text("search-query"), "sharedfixture");
+    for owner in [primary, secondary] {
+        assert!(trees[2].has(&format!("owner-{owner}|t00000")));
+    }
+}
+
+#[test]
+fn saved_searches_page_and_reselect_after_keyboard_delete() {
+    let run = Run::new(4);
+    let trees = run.exec(
+        &[
+            "--size",
+            "520x360",
+            "--chrome",
+            "--script",
+            &script_path("saved-search-pages"),
+        ],
+        &["duplicate", "last", "confirm", "previous"],
+        &run.db,
+    );
+    assert!(trees[0].has("saved-error"));
+    assert!(trees[1].has("saved-run-2"));
+    assert!(!trees[1].has("saved-run-0"));
+    assert!(trees[2].has("saved-confirm"));
+    assert!(trees[2].all_text().lines().any(|text| text == "C"));
+    assert!(!trees[3].has("saved-run-2"));
+    assert!(trees[3].has("saved-run-1"));
+    assert_eq!(trees[3].text("search-query"), "is:unread");
+}
+
+impl Run {
+    fn with_signatures(&self, script: &str, marks: &[&str]) -> Vec<Tree> {
+        self.exec_with_settings(
+            &["--script", &script_path(script)],
+            marks,
+            &self.db,
+            &self.dir.path().join("no-keys.toml"),
+            Some(&self.dir.path().join("settings.toml")),
+        )
+    }
+}
+
+#[test]
+fn signature_settings_save_cancel_and_clear_only_the_current_mailbox() {
+    let run = Run::new(4);
+    let path = run.dir.path().join("settings.toml");
+    std::fs::write(
+        &path,
+        "cache_days=55 # keep\n[signatures]\n\"other@example.org\" = 'Other signoff'\n",
+    )
+    .unwrap();
+    let trees = run.with_signatures("signature", &["editing", "cleared", "new"]);
+    let signature = "Kind regards,\nSam";
+    assert_eq!(trees[0].text("signature-input"), signature);
+    assert_eq!(trees[1].text("signature-input"), "");
+    assert_eq!(
+        trees[2].text("compose-body"),
+        format!("\n\n-- \n{signature}")
+    );
+    let trees = run.with_signatures("signature-clear", &["loaded", "new"]);
+    assert_eq!(trees[0].text("signature-input"), signature);
+    assert_eq!(trees[1].text("compose-body"), "");
+    let contents = std::fs::read_to_string(&path).unwrap();
+    assert!(contents.contains("# keep"));
+    assert!(contents.contains("Other signoff"));
+    assert!(!contents.contains("Kind regards"));
+}
+
+#[test]
+fn signature_is_editable_body_text_and_never_reapplied_to_reopened_drafts() {
+    let run = Run::new(4);
+    let path = run.dir.path().join("settings.toml");
+    std::fs::write(
+        &path,
+        "[signatures]\n\"me@example.com\" = 'First signoff'\n",
+    )
+    .unwrap();
+    let trees = run.with_signatures("compose", &["normal"]);
+    let expected = "Hello\nWorld\n\n-- \nFirst signoff";
+    assert_eq!(trees[0].text("compose-body"), expected);
+    std::fs::write(&path, "[signatures]\n\"me@example.com\" = 'New signoff'\n").unwrap();
+    let trees = run.with_signatures("drafts", &["reopened"]);
+    assert_eq!(trees[0].text("compose-body"), expected);
+}
+
+#[test]
+fn signature_settings_require_a_single_mailbox_and_follow_account_switches() {
+    let (run, primary, secondary) = unified_fixture();
+    let path = run.dir.path().join("settings.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[signatures]\n\"{primary}\" = 'First signoff'\n\"{secondary}\" = 'Second signoff'\n"
+        ),
+    )
+    .unwrap();
+    let trees = run.exec_with_settings(
+        &[
+            "--scene",
+            "unified-accounts",
+            "--script",
+            &script_path("signature-sender"),
+        ],
+        &["unified", "secondary"],
+        &run.db,
+        &run.dir.path().join("no-keys.toml"),
+        Some(&path),
+    );
+    assert_eq!(trees[0].text("status-account"), "All accounts");
+    assert!(!trees[0].has("signature-input"));
+    assert!(!trees[0].all_text().contains("signoff"));
+    assert!(trees[0].has("signature-unavailable"));
+    assert_eq!(trees[1].text("signature-owner"), secondary);
+    assert_eq!(trees[1].text("signature-input"), "Second signoff");
+    assert!(!trees[1].all_text().contains("First signoff"));
+}
+
+#[test]
+fn signature_precedes_reply_quotes_and_attachment_forwards() {
+    for (run, script, mark, prefix, quote) in [
+        (
+            reply_fixture(),
+            "compose-reply",
+            "written",
+            "Reply text",
+            "> quote body",
+        ),
+        (
+            forward_fixture(),
+            "compose-files",
+            "removed",
+            "",
+            "Forward this",
+        ),
+    ] {
+        std::fs::write(
+            run.dir.path().join("settings.toml"),
+            "[signatures]\n\"me@example.com\" = 'Sam'\n",
+        )
+        .unwrap();
+        let trees = run.with_signatures(script, &[mark]);
+        let body = trees[0].text("compose-body");
+        assert!(body.starts_with(&format!("{prefix}\n\n-- \nSam\n\n")));
+        assert!(body.contains(quote));
+        assert_eq!(body.matches("Sam").count(), 1);
+    }
+}
+
+fn body_fixture(body: &str) -> Run {
+    let run = Run::new(4);
+    let mut draft = mail_core::Draft::new();
+    draft.to.push("test@example.invalid".into());
+    draft.subject = "Navigation".into();
+    draft.body = body.into();
+    let writer = mail_core::actor::LocalDraftWriter::spawn(Store::open(&run.db).unwrap(), |_| {});
+    writer.save_draft(draft);
+    writer.shutdown();
+    run
+}
+
+#[test]
+fn body_motions_resume_typing_at_the_target_and_persist_the_edits() {
+    let body = "alpha beta\n  indented\nthird\nfourth";
+    let run = body_fixture(body);
+    let trees = run.play("body-motions", &["word", "end", "edited", "closed"]);
+    assert_eq!(trees[0].mode(), "NORMAL");
+    assert!(trees[0].has("compose-position"));
+    assert_eq!(trees[0].text("compose-body"), body);
+    assert_eq!(
+        trees[1].text("compose-body"),
+        "alpha New beta\n  indented\nthird\nfourth"
+    );
+    let expected = "alpha New beta\n  *indented\nthird!\nfourth?";
+    assert_eq!(trees[2].mode(), "INSERT");
+    assert_eq!(trees[2].text("compose-body"), expected);
+    assert!(!trees[3].has("composer"));
+    let store = Store::open_readonly(&run.db).unwrap();
+    let drafts = store.list_drafts().unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].body, expected);
+    assert_eq!(drafts[0].to[0].address, "test@example.invalid");
+    assert_eq!(drafts[0].subject, "Navigation");
+    assert!(store.list_outbox().unwrap().is_empty());
+}
+
+#[test]
+fn body_motions_keep_grapheme_columns_across_short_lines() {
+    let body = "abcde\nx\n👩‍💻e\u{301}🇧🇪zb";
+    let run = body_fixture(body);
+    let trees = run.play("body-columns", &["target", "edited"]);
+    assert_eq!(trees[0].mode(), "NORMAL");
+    assert_eq!(trees[0].text("compose-body"), body);
+    assert_eq!(trees[1].text("compose-body"), "abcde\nx\n👩‍💻e\u{301}🇧🇪zXb");
+}
+
+#[test]
+fn body_motions_are_literal_in_insert_and_gmail_keeps_escape_to_close() {
+    for gmail in [false, true] {
+        let run = body_fixture("Start ");
+        let trees = run.play_preset(
+            "body-literal",
+            &["typed", "escaped"],
+            if gmail {
+                "preset='gmail'"
+            } else {
+                "preset='vim'"
+            },
+        );
+        assert_eq!(trees[0].mode(), "INSERT");
+        assert_eq!(trees[0].text("compose-body"), "Start hjkl0$^wbeGgaiIA");
+        assert_eq!(trees[1].has("composer"), !gmail);
+    }
+}
+
+#[test]
+fn body_motions_respect_unbound_and_remapped_keys() {
+    let run = body_fixture("abc");
+    let trees = run.play_preset(
+        "body-remap",
+        &["edited"],
+        "preset='vim'\n[normal.composer]\nl='none'\nq='body_right'\n",
+    );
+    assert_eq!(trees[0].text("compose-body"), "aXbc");
+}
+
+#[test]
+fn body_motions_scroll_long_messages_in_normal_mode() {
+    let body = (1..=140)
+        .map(|i| format!("Line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let run = body_fixture(&body);
+    let trees = run.play("body-long", &["top", "middle", "bottom", "first", "edited"]);
+    for tree in &trees[..4] {
+        assert_eq!(tree.mode(), "NORMAL");
+        assert_eq!(tree.text("compose-body"), body);
+    }
+    let top = trees[0].y("compose-body");
+    let middle = trees[1].y("compose-body");
+    assert!(top - middle > 300.);
+    assert!(middle - trees[2].y("compose-body") > 300.);
+    assert!((top - trees[3].y("compose-body")).abs() < 2.);
+    assert_eq!(trees[4].text("compose-body"), format!("X{body}"));
+}
+
+#[test]
+fn body_motions_leave_addresses_alone_and_resume_after_help() {
+    let run = body_fixture("one two");
+    let trees = run.play(
+        "body-fields",
+        &["address", "insert", "word", "help", "edited"],
+    );
+    assert_eq!(trees[0].mode(), "NORMAL");
+    assert!(!trees[0].has("compose-position"));
+    assert_eq!(trees[1].mode(), "INSERT");
+    assert_eq!(trees[2].text("compose-position"), "1:3");
+    assert!(trees[3].has("help"));
+    assert_eq!(trees[4].text("compose-to"), "test@example.invalid");
+    assert_eq!(trees[4].text("compose-body"), "one! two");
+}
+
+#[test]
+fn snooze_from_reader_persists_across_presets_without_changing_gmail() {
+    let run = Run::new(120);
+    let unread = Store::open_readonly(&run.db)
+        .unwrap()
+        .unread_thread_count("INBOX")
+        .unwrap();
+    let trees = run.play(
+        "snooze",
+        &[
+            "before",
+            "picker",
+            "cancelled",
+            "reader",
+            "after",
+            "last",
+            "first",
+        ],
+    );
+    assert_eq!(trees[0].pos(), "1/120");
+    assert!(trees[1].has("snooze-dialog"));
+    assert!(!trees[2].has("snooze-dialog"));
+    assert_eq!(trees[2].pos(), "1/120");
+    assert_eq!(trees[3].text("reader-subject"), run.subject("t00000"));
+    assert_eq!(trees[4].pos(), "1/119");
+    assert!(!trees[4].has("t00000"));
+    assert!(!trees[4].all_text().contains(&run.subject("t00000")));
+    assert_eq!(
+        trees[4].text("status-unread"),
+        format!("{} unread", unread - 1)
+    );
+    assert_eq!(trees[5].pos(), "119/119");
+    assert!(trees[5].has("t00119"));
+    assert_eq!(trees[6].pos(), "1/119");
+    let store = Store::open_readonly(&run.db).unwrap();
+    assert_eq!(store.count_threads("INBOX").unwrap(), 120);
+    assert_eq!(store.unread_thread_count("INBOX").unwrap(), unread);
+    assert_eq!(store.pending_count().unwrap(), 0);
+    drop(store);
+    let trees = run.play_preset(
+        "snooze-manage",
+        &[
+            "restart", "all", "search", "deferred", "reader", "restored", "inbox",
+        ],
+        "preset='gmail'",
+    );
+    assert_eq!(trees[0].pos(), "1/119");
+    assert!(!trees[0].has("t00000"));
+    assert!(trees[1].has("t00000"));
+    assert!(trees[2].has("t00000"));
+    assert_eq!(trees[3].text("mailbox-title"), "Snoozed");
+    assert_eq!(trees[3].pos(), "1/1");
+    assert!(!trees[3].text("snooze-until-t00000").is_empty());
+    assert_eq!(trees[4].text("reader-subject"), run.subject("t00000"));
+    assert!(!trees[5].has("snooze-until-t00000"));
+    assert_eq!(trees[6].pos(), "1/120");
+    assert!(trees[6].has("t00000"));
+    assert_eq!(trees[6].text("status-unread"), format!("{unread} unread"));
+    let trees = run.play("snooze-expiry", &["inbox", "deferred"]);
+    assert_eq!(trees[0].pos(), "1/120");
+    assert!(!trees[1].has("t00000"));
+}
+
+#[test]
+fn snooze_last_thread_can_be_reached_from_an_empty_inbox() {
+    let run = Run::new(1);
+    let trees = run.play("snooze-all", &["empty", "deferred", "back"]);
+    assert!(!trees[0].has("t00000"));
+    assert!(trees[0].has("snooze-button"));
+    assert_eq!(trees[1].text("mailbox-title"), "Snoozed");
+    assert!(trees[1].has("t00000"));
+    assert_eq!(trees[2].text("mailbox-title"), "Inbox");
+    assert!(trees[2].has("t00000"));
+}
+
+#[test]
+fn snooze_in_all_accounts_hides_only_the_selected_mailbox_copy() {
+    let (run, primary, secondary) = unified_fixture();
+    let trees = run.exec(
+        &[
+            "--scene",
+            "unified-accounts",
+            "--script",
+            &script_path("snooze-accounts"),
+        ],
+        &["both", "hidden", "deferred", "back"],
+        &run.db,
+    );
+    let a = format!("owner-{primary}|t00000");
+    let b = format!("owner-{secondary}|t00000");
+    assert!(trees[0].has(&a) && trees[0].has(&b));
+    assert!(trees[1].has(&a) && !trees[1].has(&b));
+    assert_eq!(trees[1].pos(), "1/7");
+    assert!(!trees[2].has(&a) && trees[2].has(&b));
+    assert_eq!(trees[2].pos(), "1/1");
+    assert!(trees[3].has(&a) && trees[3].has(&b));
+    assert_eq!(trees[3].pos(), "1/8");
+}
+
+#[test]
+fn snooze_expiry_respects_current_inbox_membership_after_restart() {
+    let run = Run::new(4);
+    let mut store = Store::open(&run.db).unwrap();
+    let now = app::reduce::now_ms();
+    let file = run.dir.path().join("mail.db.snoozes.json");
+    let records = serde_json::json!({
+        "owner":"me@example.com",
+        "threads":{"t00000":now-1, "t00001":now+3_600_000, "t00002":now-1, "t00003":now+3_600_000}
+    });
+    std::fs::write(&file, records.to_string()).unwrap();
+    for message in store.get_thread("t00002").unwrap().unwrap().messages {
+        store
+            .apply_label_change(&message.id, &[], &["INBOX".to_owned()])
+            .unwrap();
+    }
+    store.delete_thread("t00003").unwrap();
+    assert_eq!(store.count_threads("INBOX").unwrap(), 2);
+    drop(store);
+    let trees = run.play("snooze-expiry", &["inbox", "deferred", "back"]);
+    for tree in [&trees[0], &trees[2]] {
+        assert_eq!(tree.pos(), "1/1");
+        assert!(tree.has("t00000"));
+        assert!(!tree.has("t00001"));
+        assert!(!tree.has("t00002"));
+        assert!(!tree.has("t00003"));
+    }
+    assert_eq!(trees[1].pos(), "1/1");
+    assert!(trees[1].has("t00001"));
+    let store = Store::open_readonly(&run.db).unwrap();
+    assert_eq!(store.count_threads("INBOX").unwrap(), 2);
+    assert_eq!(store.pending_count().unwrap(), 0);
+}
+
+#[test]
+fn snooze_refuses_corrupt_records_without_hiding_mail() {
+    let run = Run::new(4);
+    let file = run.dir.path().join("mail.db.snoozes.json");
+    let corrupt = "{private fixture";
+    std::fs::write(&file, corrupt).unwrap();
+    let trees = run.play("snooze-error", &["after"]);
+    assert_eq!(trees[0].pos(), "1/4");
+    assert!(trees[0].has("t00000"));
+    assert!(!trees[0].all_text().contains(corrupt));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), corrupt);
+}
+
+#[test]
+fn snooze_palette_follows_the_thread_owner_after_account_switch() {
+    let (run, _, secondary) = unified_fixture();
+    let trees = run.exec(
+        &[
+            "--scene",
+            "unified-accounts",
+            "--script",
+            &script_path("snooze-switch"),
+        ],
+        &["dialog", "hidden", "single", "deferred", "restored"],
+        &run.db,
+    );
+    assert!(trees[0].has("snooze-dialog"));
+    assert_eq!(trees[1].pos(), "1/7");
+    assert_eq!(trees[2].text("status-account"), secondary);
+    assert_eq!(trees[2].pos(), "1/3");
+    assert!(!trees[2].has("t00000"));
+    assert_eq!(trees[3].pos(), "1/1");
+    assert!(trees[3].has("t00000"));
+    assert_eq!(trees[4].pos(), "1/4");
+    assert!(trees[4].has("t00000"));
+}
+
+fn only_draft(run: &Run) -> mail_core::Draft {
+    let store = Store::open_readonly(&run.db).unwrap();
+    let mut drafts = store.list_drafts().unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert!(store.list_outbox().unwrap().is_empty());
+    drafts.pop().unwrap()
+}
+
+#[test]
+fn rich_selection_persists_without_typing_and_clears_after_restart() {
+    use mail_core::{FormatRange, TextStyle};
+    let body = "Café 👩‍💻 & <mail>";
+    let run = body_fixture(body);
+    let trees = run.play("rich-selection", &["styled", "normal", "closed"]);
+    assert_eq!(trees[0].mode(), "INSERT");
+    assert_eq!(trees[0].text("compose-body"), body);
+    assert_eq!(trees[1].mode(), "NORMAL");
+    assert!(!trees[2].has("composer"));
+    let draft = only_draft(&run);
+    assert_eq!(draft.body, body);
+    assert_eq!(draft.formatting.len(), 3);
+    for style in [TextStyle::Bold, TextStyle::Italic, TextStyle::Underline] {
+        assert!(draft.formatting.contains(&FormatRange {
+            start: 0,
+            end: body.len(),
+            style
+        }));
+    }
+    let trees = run.play_preset(
+        "rich-clear",
+        &["loaded", "cleared", "closed"],
+        "preset='gmail'",
+    );
+    assert_eq!(trees[0].text("compose-body"), body);
+    assert_eq!(trees[1].mode(), "INSERT");
+    assert!(!trees[2].has("composer"));
+    let plain = only_draft(&run);
+    assert_eq!(plain.body, body);
+    assert!(plain.formatting.is_empty());
+    assert!(
+        !plain
+            .mime(&"me@example.com".into())
+            .unwrap()
+            .contains("text/html")
+    );
+}
+
+#[test]
+fn rich_typing_survives_vim_insertion_and_keyboard_clear() {
+    use mail_core::{FormatRange, TextStyle};
+    let run = body_fixture("Start ");
+    let trees = run.play_preset("rich-type", &["done", "closed"], "preset='gmail'");
+    assert_eq!(trees[0].text("compose-body"), "Start bold and slanted");
+    assert!(!trees[1].has("composer"));
+    let saved = only_draft(&run);
+    assert_eq!(
+        saved.formatting,
+        [
+            FormatRange {
+                start: 6,
+                end: 10,
+                style: TextStyle::Bold
+            },
+            FormatRange {
+                start: 15,
+                end: 22,
+                style: TextStyle::Italic
+            },
+        ]
+    );
+    let trees = run.play("rich-vim", &["insert", "edited"]);
+    assert_eq!(trees[0].mode(), "INSERT");
+    assert_eq!(trees[1].text("compose-body"), "Start Xbold and slanted");
+    let edited = only_draft(&run);
+    assert!(
+        edited
+            .formatting
+            .iter()
+            .any(|r| r.style == TextStyle::Bold && r.start <= 7 && r.end == 11)
+    );
+    assert!(edited.formatting.contains(&FormatRange {
+        start: 16,
+        end: 23,
+        style: TextStyle::Italic
+    }));
+    let trees = run.play("rich-clear-key", &["cleared"]);
+    assert_eq!(trees[0].text("compose-body"), edited.body);
+    assert!(only_draft(&run).formatting.is_empty());
+}
+
+#[test]
+fn rich_undo_after_autosave_removes_the_persisted_style() {
+    let run = body_fixture("Keep the words");
+    let trees = run.play("rich-undo", &["bold", "saved", "undo"]);
+    let fill = |i: usize| &trees[i].el("compose-bold").unwrap()["fill"];
+    assert_eq!(fill(0), fill(1));
+    assert_ne!(fill(1), fill(2));
+    for tree in &trees {
+        assert_eq!(tree.text("compose-body"), "Keep the words");
+    }
+    let draft = only_draft(&run);
+    assert_eq!(draft.body, "Keep the words");
+    assert!(draft.formatting.is_empty());
+}
+
+#[test]
+fn rich_redo_after_autosave_restores_the_persisted_style() {
+    let run = body_fixture("Keep the words");
+    let trees = run.play("rich-redo", &["bold", "undo", "redo"]);
+    let fill = |i: usize| &trees[i].el("compose-bold").unwrap()["fill"];
+    assert_ne!(fill(0), fill(1));
+    assert_eq!(fill(0), fill(2));
+    let draft = only_draft(&run);
+    assert_eq!(draft.body, "Keep the words");
+    assert_eq!(
+        draft.formatting,
+        [mail_core::FormatRange {
+            start: 0,
+            end: draft.body.len(),
+            style: mail_core::TextStyle::Bold
+        }]
+    );
 }

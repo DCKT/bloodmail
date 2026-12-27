@@ -93,7 +93,7 @@ let undone: GroupId = core.undo(group);
 - The writer records a send or draft-create attempt before dispatch. A never-started send resumes across restart even when overdue. Connection failures before transmission, rate limits and definitive HTTP 503 rejections can retry. A 401 still refreshes the access token. `Sent { id, thread }` follows delivery, with an empty thread ID when a 2xx response body cannot be decoded. A definitive permanent failure restores the draft and reports `SendFailed { id, reason }`.
 - An interrupted send, read timeout or ambiguous server response triggers a Sent lookup with the stable Internet Message-ID from `SendId::message_id()`. A positive match completes the send. Without a match, the snapshot stays in the outbox with `OutboxStatus::Uncertain`, and `SendFailed` gives the reason. A held snapshot has no automatic resend or draft upload. A missing search result can reflect indexing delay or an unavailable lookup. Check Gmail's Sent folder or search for `rfc822msgid:<message-id>` before deciding whether to resend. [Gmail messages.list reference](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list)
 - A draft create with an interrupted request or missing response body is held locally with a `draft_failure` reason, so autosave cannot issue another create. Check Gmail Drafts for the remote copy. After checking Gmail, use `recover_uncertain_draft` with the local draft ID to keep the snapshot editable without scheduling an upload, or `dismiss_uncertain_draft` to remove only the local held snapshot. Editing or sending a recovered snapshot is an explicit new operation.
-- Plain-text editing can discard rich formatting. Imported inline assets are ordinary files when resending. Mailbox addresses must be ASCII. Schema v6 records future attempts. Older queued rows lack an attempt marker. A crash between recording an attempt and making the request can also produce a held snapshot, and a remote draft created just before a lost response may appear separately when Gmail drafts sync.
+- Importing HTML from another editor can discard unsupported formatting. Imported inline assets are ordinary files when resending. Mailbox addresses must be ASCII. Schema v6 records future attempts. Older queued rows lack an attempt marker. A crash between recording an attempt and making the request can also produce a held snapshot, and a remote draft created just before a lost response may appear separately when Gmail drafts sync.
 
 The app can use `actor::LocalDraftWriter` in offline mode. It owns the write connection and queues
 draft edits on the same store thread mechanism as the online core. It does not construct a Gmail
@@ -193,9 +193,29 @@ New records store file bytes as base64 alongside the draft. Clean remote drafts
 cached before file support are fetched again on the next draft sync. A malformed
 or oversized import is rejected as a whole and retried on later sync.
 
-Call `Draft::validate` for header and attachment checks before queuing. The
+Call `Draft::validate` for header, formatting and attachment checks before queuing. The
 worker builds multipart/mixed only when files are present. It encodes each
 filename using RFC 2231 and each body as wrapped base64. The MIME boundary
 uses the stable send ID. The limits are 100 files and 20 MiB total before
 encoding. `mime::forward_attachments` checks the complete visible filename
 list before decoding the original raw message.
+
+## Inline formatting (M12)
+
+`Draft::formatting` carries a list of `FormatRange` values. Each style is
+`TextStyle::Bold`, `Italic` or `Underline`. Each range starts and ends on
+UTF-8 boundaries in `Draft::body` and excludes the ending byte. Empty or
+invalid ranges fail validation. The field defaults to an empty list and
+is omitted from JSON when empty, so preexisting drafts and outbox snapshots
+retain the plain-text path. No migration is needed.
+
+Formatted bodies use multipart/alternative, with UTF-8 plain text first and
+HTML second. Both parts use quoted-printable. The encoder escapes the text
+and emits only fixed wrapper, line break and style tags. It splits overlapping
+ranges into balanced runs. Any attachments follow the complete alternative
+inside multipart/mixed. Draft uploads and queued sends share the renderer.
+
+Import restores only the supported inline tags in rune-mail's wrapper when
+the decoded text matches the plain part. Rewritten or unrelated HTML falls
+back to the ordinary text import. The app never saves raw HTML for later
+delivery. Line endings normalize to LF on import.

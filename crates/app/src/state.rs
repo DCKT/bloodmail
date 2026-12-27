@@ -28,6 +28,7 @@ pub enum Pane {
 pub enum MailboxView {
     #[default]
     Inbox,
+    Snoozed,
     Starred,
     Sent,
     AllMail,
@@ -43,6 +44,7 @@ impl MailboxView {
     pub fn title(&self) -> &str {
         match self {
             Self::Inbox => "Inbox",
+            Self::Snoozed => "Snoozed",
             Self::Starred => "Starred",
             Self::Sent => "Sent",
             Self::AllMail => "All Mail",
@@ -54,7 +56,7 @@ impl MailboxView {
 
     pub fn scope(&self) -> ThreadScope<'_> {
         ThreadScope::Folder(match self {
-            Self::Inbox => INBOX,
+            Self::Inbox | Self::Snoozed => INBOX,
             Self::Starred => "STARRED",
             Self::Sent => "SENT",
             Self::AllMail => return ThreadScope::AllMail,
@@ -163,6 +165,7 @@ pub struct State {
     pub account: crate::account::Account,
     pub(crate) unified: crate::unified::Unified,
     pub settings: crate::settings::Settings,
+    pub(crate) signatures: crate::settings::Signatures,
     pub settings_error: Option<String>,
     pub(crate) settings_panel: Option<crate::settings_panel::Panel>,
     pub(crate) window_focused: bool,
@@ -173,6 +176,7 @@ pub struct State {
     pub local_drafts: Option<mail_core::actor::LocalDraftWriter>,
     pub win: Window,
     pub mailbox: MailboxView,
+    pub(crate) snoozes: crate::snooze::Snoozes,
     pub listing_epoch: u64,
     pub unread_epoch: u64,
     pub(crate) unread_handle: Option<rune::AppHandle<State>>,
@@ -257,6 +261,7 @@ impl State {
             account: Default::default(),
             unified: Default::default(),
             settings: Default::default(),
+            signatures: Default::default(),
             settings_error: None,
             settings_panel: None,
             window_focused: false,
@@ -267,6 +272,7 @@ impl State {
             local_drafts: None,
             win: Window::default(),
             mailbox: MailboxView::Inbox,
+            snoozes: Default::default(),
             listing_epoch: 0,
             unread_epoch: 0,
             unread_handle: None,

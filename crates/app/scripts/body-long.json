@@ -1,0 +1,16 @@
+[
+  {"t":0.3,"type":"type","text":"gd","every":0.06},
+  {"t":0.87,"type":"key","name":"Enter"},
+  {"t":1.47,"type":"key","name":"Escape"},
+  {"t":2.07,"type":"type","text":"gg","every":0.06},
+  {"t":2.64,"type":"mark","name":"top"},
+  {"t":2.84,"type":"type","text":"64G","every":0.06},
+  {"t":3.47,"type":"mark","name":"middle"},
+  {"t":3.67,"type":"type","text":"G","every":0.06},
+  {"t":4.18,"type":"mark","name":"bottom"},
+  {"t":4.38,"type":"type","text":"1G","every":0.06},
+  {"t":4.95,"type":"mark","name":"first"},
+  {"t":5.15,"type":"type","text":"i","every":0.06},
+  {"t":5.66,"type":"type","text":"X","every":0.06},
+  {"t":6.17,"type":"mark","name":"edited"}
+]
