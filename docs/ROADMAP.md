@@ -4,6 +4,8 @@ The user reported successful testing on 2026-12-21 and approved the daily-driver
 
 ## Current milestone
 
+The [performance follow-up](agents/handoffs/perf-followup.md) reduces work on [long jumps](M5.md#far-jumps-after-m12) and avoids rebuilding a single-account Inbox for [small sets of snoozes](M11.md#large-inboxes). The first comfortable-mode jump can still exceed 16 ms. Large snooze sets retain the background index.
+
 [M12](M12.md) adds bold, italic and underline in the message body. See the [handoff](agents/handoffs/m12.md). Native text selection and delivered formatting still need a manual check.
 
 ## Local snooze

@@ -331,9 +331,11 @@ pub fn build_state(handle: AppHandle<State>) -> State {
             Err(error) => s.notice = Some(format!("draft storage unavailable: {error}")),
         }
         s.load_snoozes();
-        if s.uses_mailbox_index() {
+        if s.snoozes.next.is_some() {
             s.reload_list();
-        } else {
+        }
+        if !s.uses_mailbox_index() {
+            s.unread_stale = false;
             s.start_mailbox_load();
         }
         load_correspondents_in_background(path, handle, None);

@@ -397,6 +397,9 @@ fn list_pane(s: &State, t: &Theme, dark: bool, width: f32, header_padding: f32) 
                     None => el().h(height).w_full(),
                 },
             )
+            // A far jump shapes the destination band in one frame. These
+            // fixed-height rows need only a small margin around the viewport.
+            .virtual_overscan(0.5, 0.2)
             .virtual_rows_version(if s.uses_inbox_slots() {
                 (
                     true,

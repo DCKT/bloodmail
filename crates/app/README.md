@@ -409,6 +409,12 @@ thread stays archived when the deadline passes. All accounts uses the
 thread's owning mailbox. Wake times are fixed instants and survive restart.
 The app checks deadlines while running and when loading the mailbox.
 
+With up to 128 active deadlines, a single Inbox can page through SQLite
+and skip deferred threads without loading the entire mailbox. Only matching
+Inbox threads count toward the hidden total. Snoozed can look up those IDs
+directly. Larger sets use a background index, which the Inbox keeps until
+the next mailbox initialization. All accounts uses its merged index.
+
 A private `.snoozes.json` file beside each mailbox database holds the owner
 address, thread IDs and deadlines in plain text. The file stays with the
 cache on sign-out. Invalid, symlinked, oversized (over 1 MiB) or mismatched

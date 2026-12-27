@@ -19,6 +19,9 @@ use std::{
     path::Path,
 };
 
+// Limit the extra rows read for a filtered keyset page. Beyond this use
+// the ordinary background folder index, retaining it until the next load.
+const SPARSE_LIMIT: usize = 128;
 type Deadlines = BTreeMap<String, i64>;
 const LIMIT: u64 = 1024 * 1024;
 const READ_ERROR: &str = "Could not read local snoozes. Check the mailbox files.";
@@ -95,7 +98,7 @@ fn update(
 
 #[derive(Default)]
 pub(crate) struct Snoozes {
-    deadlines: Deadlines,
+    pub(crate) deadlines: Deadlines,
     pub next: Option<i64>,
     // Once a filtered index has been installed keep using it through the last wake.
     pub indexed: bool,
@@ -140,6 +143,10 @@ fn choices(now: i64) -> [i64; 3] {
 }
 
 impl State {
+    pub(crate) fn sparse_snoozed_view(&self) -> bool {
+        self.mailbox == MailboxView::Snoozed && self.snoozes.deadlines.len() <= SPARSE_LIMIT
+    }
+
     pub(crate) fn load_snoozes(&mut self) {
         let now = now_ms();
         let mut snoozes = Snoozes::default();
@@ -172,7 +179,7 @@ impl State {
             }
         }
         snoozes.schedule();
-        snoozes.indexed = snoozes.next.is_some();
+        snoozes.indexed = snoozes.deadlines.len() > SPARSE_LIMIT;
         self.snoozes = snoozes;
         if failed {
             self.notice = Some(READ_ERROR.into())
@@ -284,12 +291,11 @@ impl State {
             self.snoozes.deadlines.remove(&id);
         }
         self.snoozes.schedule();
-        let indexed = self.uses_mailbox_index();
-        self.snoozes.indexed = true;
-        if indexed {
-            self.patch_rows(&[id]);
-        } else {
+        if !self.uses_mailbox_index() && self.snoozes.deadlines.len() > SPARSE_LIMIT {
+            self.snoozes.indexed = true;
             self.reload_list();
+        } else {
+            self.remove_deferred_row(id);
         }
         self.notice = Some(until.map_or_else(
             || "Returned to Inbox".into(),
@@ -488,9 +494,13 @@ mod tests {
     };
 
     fn mailbox() -> (tempfile::TempDir, State) {
+        mailbox_with_rows(7)
+    }
+
+    fn mailbox_with_rows(rows: usize) -> (tempfile::TempDir, State) {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("mail.db");
-        fixture::generate(&db, 7, 1_750_000_000_000).unwrap();
+        fixture::generate_spaced(&db, rows, 1_750_000_000_000, Some(0)).unwrap();
         let mut s = State::new(
             Some(Store::open_readonly(&db).unwrap()),
             None,
@@ -508,6 +518,141 @@ mod tests {
         s.choose_snooze(0);
         assert!(s.listing_index_of(&id).is_none());
         (id, s.snoozes.next.unwrap())
+    }
+
+    #[test]
+    fn sparse_pages_keep_visible_ranks_and_bounded_windows_across_ties() {
+        let (_d, mut s) = mailbox_with_rows(1100);
+        let all =
+            s.db.as_ref()
+                .unwrap()
+                .list_threads(MailboxView::Inbox.scope(), 1100, None)
+                .unwrap();
+        let deadline = now_ms() + 60_000;
+        for i in [0, 40, 100, 101, 600, 900, 1099] {
+            s.snoozes.deadlines.insert(all[i].id.clone(), deadline);
+        }
+        for id in ["s00000", "missing"] {
+            s.snoozes.deadlines.insert(id.into(), deadline);
+        }
+        s.snoozes.schedule();
+        let expected = all
+            .iter()
+            .filter(|r| s.in_snooze_scope(&r.id))
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), 1093);
+        s.reload_list();
+        assert_eq!(s.total, expected.len());
+        assert_eq!(
+            s.unread_count(),
+            Some(expected.iter().filter(|r| r.unread()).count())
+        );
+        assert!(!s.uses_mailbox_index());
+        for i in [1092, 0, 550, 1092, 0] {
+            s.ensure_loaded(i);
+            let start = s.win.base;
+            for _ in 0..3 {
+                s.reload_list();
+                assert_eq!((s.win.base, s.win.rows.len()), (start, 100));
+                assert_eq!(s.win.get(i).unwrap().id, expected[i].id);
+            }
+            assert_eq!(s.index_of(&expected[420].id), Some(420));
+        }
+        let steps = (0..expected.len()).step_by(50);
+        for i in steps.clone().chain(steps.rev()) {
+            s.ensure_loaded(i);
+            assert!(s.win.rows.len() <= 500);
+            assert_eq!(s.win.get(i).unwrap().id, expected[i].id);
+            for (p, row) in s.win.rows.iter().enumerate() {
+                assert_eq!(row.id, expected[s.win.base + p].id);
+            }
+        }
+        s.wake_snoozes(deadline);
+        assert_eq!(s.total, all.len());
+        assert_eq!(
+            s.unread_count(),
+            Some(all.iter().filter(|r| r.unread()).count())
+        );
+    }
+
+    #[test]
+    fn sparse_snooze_filters_late_unread_and_ignores_removed_mail_on_wake() {
+        let (_d, mut s) = mailbox();
+        let unread = s.unread_ids.take().unwrap();
+        let (id, deadline) = defer_selected(&mut s);
+        assert!(!s.mailbox_index_pending && !s.uses_mailbox_index());
+        assert!(!s.set_unread(unread.iter().cloned().collect()));
+        assert_eq!(
+            s.unread_count(),
+            Some(unread.len() - usize::from(unread.contains(&id)))
+        );
+        let (other, second) = defer_selected(&mut s);
+        let mut writer = Store::open(s.db_path.as_ref().unwrap()).unwrap();
+        writer.delete_thread(&id).unwrap();
+        for msg in writer.thread_outline(&other).unwrap() {
+            writer
+                .apply_label_change(&msg.id, &[], &["INBOX".to_string()])
+                .unwrap();
+        }
+        s.patch_rows(&[id.clone(), other.clone()]);
+        assert_eq!(s.total, 5);
+        s.wake_snoozes(deadline.max(second));
+        assert_eq!(s.total, 5);
+        assert!(s.index_of(&id).is_none());
+        assert!(s.index_of(&other).is_none());
+    }
+
+    #[test]
+    fn crossing_sparse_limit_in_unified_reloads_single_mailbox_and_wakes_during_load() {
+        let (_d, mut s) = mailbox_with_rows(SPARSE_LIMIT + 10);
+        let db = s.db_path.clone().unwrap();
+        let deadline = now_ms() + 60_000;
+        let entries = (0..SPARSE_LIMIT)
+            .map(|i| (format!("t{i:05}"), deadline))
+            .collect::<Deadlines>();
+        let owner = "me@example.com";
+        fs::write(
+            path(&db),
+            serde_json::json!({"owner":owner, "threads":entries}).to_string(),
+        )
+        .unwrap();
+        s.unified.sessions.insert(
+            owner.into(),
+            unified::Session {
+                path: db.clone(),
+                store: Store::open_readonly(&db).unwrap(),
+                core: None,
+            },
+        );
+        s.unified.enabled = true;
+        s.reset_mailbox_scope(MailboxView::Inbox);
+        assert_eq!(s.total, 10);
+        let (id, _) = defer_selected(&mut s);
+        assert!(id.contains('|'));
+        s.unified.enabled = false;
+        s.reset_mailbox_scope(MailboxView::Inbox);
+        assert!(s.uses_mailbox_index());
+        assert_eq!(s.total, 9);
+        assert!(s.snoozes.deadlines.keys().all(|id| !id.contains('|')));
+        let snapshot = s.unified_index().unwrap();
+        s.mailbox_index_pending = true;
+        s.unread_ids = None;
+        s.wake_snoozes(deadline);
+        s.install_mailbox_index(snapshot.into());
+        assert_eq!(s.total, SPARSE_LIMIT + 9);
+        let last = s.snoozes.next.unwrap();
+        s.wake_snoozes(last);
+        assert_eq!(s.total, SPARSE_LIMIT + 10);
+        assert_eq!(
+            s.unread_count(),
+            Some(
+                s.db.as_ref()
+                    .unwrap()
+                    .unread_thread_ids(MailboxView::Inbox.scope())
+                    .unwrap()
+                    .len()
+            )
+        );
     }
 
     #[test]
