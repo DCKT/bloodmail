@@ -2,7 +2,12 @@
 set -euo pipefail
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-[[ $# == 0 || ( $# == 1 && $1 == --for-run ) ]] || fail "Usage: CARGO_TARGET_DIR=/absolute/build TMPDIR=/absolute/scratch packaging/macos/package.sh"
+if [[ $# == 2 && $1 == --archive ]]; then
+    [[ $2 =~ ^[1-9][0-9]*$ ]] || fail "Expected a positive decimal build number without leading zeros"
+    build=$2
+elif [[ $# != 0 && ( $# != 1 || $1 != --for-run ) ]]; then
+    fail "Usage: package.sh [--for-run | --archive BUILD]"
+fi
 [[ ${CARGO_TARGET_DIR:-} == /* && ${TMPDIR:-} == /* ]] ||
     fail "Set absolute CARGO_TARGET_DIR and TMPDIR"
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -13,7 +18,15 @@ workspace_target=$(python3 -c 'from pathlib import Path; import sys; print(Path(
     fail "Use a build directory separate from the workspace release"
 [[ ! -L "$target/release" && ! -L "$target/release/rune-mail" ]] || fail "The release output must be inside the selected build directory"
 out="$target/rune-mail.app"
-if [[ ${1:-} == --for-run ]]; then
+if [[ ${1:-} == --archive ]]; then
+    [[ ! -L "$target/archives" ]] || fail "Refusing symlinked archives directory"
+    version=$(cd "$root" && python3 packaging/macos/archive.py --version)
+    arch=$(/usr/bin/uname -m)
+    [[ "$arch" == arm64 || "$arch" == x86_64 ]] || fail "Unexpected architecture"
+    mkdir -p "$target/archives"
+    out="$target/archives/rune-mail-$version-$build-$arch"
+    [[ ! -e "$out" && ! -L "$out" ]] || fail "Archive already exists: $out"
+elif [[ ${1:-} == --for-run ]]; then
     [[ ! -L "$target/run" ]] || fail "Refusing symlinked run directory"
     mkdir -p "$target/run"
     out="$target/run/rune-mail.app"
@@ -41,6 +54,9 @@ cp "$root/packaging/macos/Info.plist" "$app/Contents/Info.plist"
 cp "$target/release/rune-mail" "$app/Contents/MacOS/rune-mail"
 if [[ ${1:-} == --for-run ]]; then
     touch "$resources/just-run"
+elif [[ ${1:-} == --archive ]]; then
+    /usr/bin/plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
+    /usr/bin/plutil -replace CFBundleVersion -string "$build" "$app/Contents/Info.plist"
 fi
 export CLANG_MODULE_CACHE_PATH="$scratch_stage/module-cache"
 export SWIFT_MODULECACHE_PATH="$scratch_stage/module-cache"
@@ -49,7 +65,12 @@ export SWIFT_MODULECACHE_PATH="$scratch_stage/module-cache"
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
 /usr/bin/codesign --force --sign - --timestamp=none "$app"
 /usr/bin/codesign --verify --strict --verbose=2 "$app"
-python3 - "$app" "$out" "${1:-}" <<'PY'
+artifact="$app"
+if [[ ${1:-} == --archive ]]; then
+    python3 "$root/packaging/macos/archive.py" "$app" "$version" "$build" "$arch"
+    artifact="$stage/release"
+fi
+python3 - "$artifact" "$out" "${1:-}" <<'PY'
 import ctypes
 import os
 import sys
@@ -62,6 +83,6 @@ RENAME_EXCL = 0x4
 # Only the managed launch copy can be exchanged with the staging directory.
 flags = RENAME_SWAP if sys.argv[3] == "--for-run" and os.path.exists(sys.argv[2]) else RENAME_EXCL
 if rename(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), flags) != 0:
-    sys.exit(f"Could not publish bundle: {os.strerror(ctypes.get_errno())}")
+    sys.exit(f"Could not publish output: {os.strerror(ctypes.get_errno())}")
 PY
 printf 'Created %s\n' "$out"

@@ -274,25 +274,56 @@ fn a_scroll_key_right_after_a_thread_switch_is_not_lost() {
 }
 
 #[test]
-fn clicking_a_row_opens_it_while_the_reader_is_open() {
+fn reader_back_button_returns_to_the_list_and_rows_open_by_click() {
     let r = Run::new(10);
-    let t = r.play("click_with_reader", &["opened", "clicked", "next"]);
+    let t = r.play("reader-click-back", &["opened", "back", "clicked", "next"]);
     assert_eq!(t[0].text("reader-subject"), "Welcome to rune-mail");
-    assert_eq!(t[1].text("reader-subject"), r.subject("t00004"));
-    assert_eq!(t[1].text("status-notice"), "");
-    assert_eq!(t[1].pos(), "5/10");
-    assert_eq!(
-        t[2].text("reader-subject"),
-        r.subject("t00005"),
-        "J steps from the clicked row"
-    );
+    assert!(!t[0].has("list"));
+    assert_eq!(t[0].rect("reader")[2], 1180.0);
+    assert_eq!(t[1].rect("list")[2], 1180.0);
+    assert!(!t[1].has("reader"));
+    assert_eq!(t[1].pos(), "1/10");
+    assert_eq!(t[2].text("reader-subject"), r.subject("t00004"));
+    assert_eq!(t[2].pos(), "5/10");
+    assert_eq!(t[3].text("reader-subject"), r.subject("t00005"));
+}
+
+#[test]
+fn inbox_week_headings_space_rows_without_counting_as_threads() {
+    let r = Run::spaced(40, 7 * 24 * 3_600_000);
+    let t = r.play("open_back", &["opened", "back-esc"]);
+    assert_eq!(t[0].text("reader-subject"), r.subject("t00002"));
+    assert_eq!(t[1].pos(), "3/40");
+    for i in 0..3 {
+        let heading = format!("date-section-{i}");
+        let thread = format!("t{i:05}");
+        assert!(t[1].y(&heading) < t[1].y(&thread));
+        if i > 0 {
+            let previous = format!("t{:05}", i - 1);
+            assert_eq!(t[1].y(&thread) - t[1].y(&previous), 64.0 + 26.0);
+        }
+    }
+}
+
+#[test]
+fn sender_avatars_show_monograms_before_the_thread_text() {
+    let r = Run::new(4);
+    let trees = r.exec(&[], &[], &r.db);
+    let tree = &trees[0];
+    assert_eq!(tree.text("sender-monogram-t00000"), "AL");
+    assert_eq!(tree.text("sender-monogram-t00001"), "NB");
+    let [x, y, w, h] = tree.rect("initial-t00000");
+    let [row_x, row_y, _, row_h] = tree.rect("t00000");
+    assert_eq!((w, h), (30., 30.));
+    assert!(x > row_x && x - row_x <= 24.);
+    assert!((y + h / 2. - row_y - row_h / 2.).abs() < 1.);
 }
 
 #[test]
 fn first_frame_dates_use_the_real_clock() {
     // Rows five hours apart: the visible ones span today, yesterday and weekdays.
     let r = Run::spaced(40, 5 * 3_600_000);
-    let t = r.exec(&[], &[], &r.db);
+    let t = r.exec(&["--size", "1180x950"], &[], &r.db);
     let all = t[0].all_text();
     assert!(all.contains("Yesterday"), "{all}");
     let weekday = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -310,11 +341,11 @@ fn open_and_back_with_every_binding() {
     );
     assert_eq!(t[0].text("reader-subject"), r.subject("t00002"));
     assert!(t[0].has("body-t00002-0"));
-    assert!(t[1].has("reader-empty"), "Esc goes back");
+    assert!(t[1].has("list") && !t[1].has("reader"), "Esc goes back");
     assert_eq!(t[1].pos(), "3/30", "selection survives the round trip");
-    assert!(t[2].has("reader-empty"));
+    assert!(t[2].has("list"));
     assert_eq!(t[3].text("reader-subject"), r.subject("t00002"));
-    assert!(t[4].has("reader-empty"));
+    assert!(t[4].has("list"));
 }
 
 #[test]
@@ -574,11 +605,23 @@ fn native_window_controls_have_room_in_the_app_headers() {
         assert!(clock_x + clock_width <= bookmark_x);
         assert!(bookmark_x + bookmark_width <= settings_x);
         assert!(settings_x + settings_width <= pane_width);
-        assert!(pane_width < width);
+        assert_eq!(pane_width, width);
         if width < 600.0 {
             assert!(settings_width < 40.0);
         }
     }
+    let reader = run.exec(
+        &[
+            "--size",
+            "520x480",
+            "--chrome",
+            "--script",
+            &script_path("open_back"),
+        ],
+        &["opened"],
+        &run.db,
+    );
+    assert!(reader[0].rect("reader-back")[0] >= controls_end + 4.0);
     let search = run.play("search-vim", &["local"]);
     assert!(search[0].rect("search-title")[0] >= controls_end + 4.0);
     let drafts = run.play("drafts", &["drafts"]);
@@ -637,6 +680,65 @@ fn offline_composer_persists_all_fields_and_drafts_reopens_after_restart() {
     assert!(trees[0].all_text().contains("Subject A"));
     assert!(trees[1].has("composer"));
     assert_eq!(trees[1].mode(), "INSERT");
+}
+
+#[test]
+fn held_send_requires_confirmation_and_recovery_preserves_the_snapshot() {
+    use mail_core::{Attachment, Draft, FormatRange, SendId, TextStyle};
+    let run = Run::new(4);
+    let send = SendId(42);
+    let draft = Draft {
+        to: vec!["recipient@example.invalid".into()],
+        cc: vec!["copy@example.invalid".into()],
+        bcc: vec!["private@example.invalid".into()],
+        body: "Test message".into(),
+        formatting: vec![FormatRange {
+            start: 0,
+            end: 4,
+            style: TextStyle::Bold,
+        }],
+        attachments: vec![Attachment::new("test.bin", vec![0, 1, 255]).unwrap()],
+        ..Draft::new()
+    };
+    // Seed a settled, uncertain send without dispatching a network request.
+    let content = serde_json::to_string(&draft).unwrap().replace('\'', "''");
+    let result = Command::new("/usr/bin/sqlite3")
+        .args(["-init", "/dev/null", "-batch"])
+        .arg(&run.db)
+        .arg(format!(
+            "INSERT INTO drafts(id,content,updated_at,state,send_id,send_at,failure,attempt)
+             VALUES('{}','{content}',{NOW},'send','{}',{NOW},'Delivery uncertain','send')",
+            draft.id, send.0
+        ))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let trees = run.play("held-send", &["held", "confirm", "cancelled"]);
+    assert!(!trees[0].has("composer"));
+    assert!(
+        trees[0]
+            .text("draft-recovery-warning")
+            .contains(&send.message_id())
+    );
+    assert!(trees[1].has("draft-confirm"));
+    assert!(!trees[2].has("draft-confirm"));
+    let db = Store::open_readonly(&run.db).unwrap();
+    assert_eq!(db.list_outbox().unwrap(), [(send, NOW, draft.clone())]);
+    assert!(db.list_drafts().unwrap().is_empty());
+
+    let trees = run.play("resolve-draft", &["held", "resolved"]);
+    assert!(trees[0].has("draft-recover"));
+    assert!(trees[1].has("draft-open"));
+    assert!(db.list_outbox().unwrap().is_empty());
+    assert_eq!(db.list_drafts().unwrap(), std::slice::from_ref(&draft));
+    let trees = run.play("drafts", &["drafts", "reopened"]);
+    assert!(trees[1].has("composer"));
+    assert_eq!(db.list_drafts().unwrap(), [draft]);
 }
 
 fn reply_fixture() -> Run {
@@ -816,7 +918,7 @@ fn session_palette_switches_preserve_reader_and_gmail_colon_with_remapped_help()
         trees[3].text("reader-subject")
     );
     assert_eq!(trees[8].pos(), "1/4");
-    assert!(trees[8].has("reader-empty"));
+    assert!(trees[8].has("list"));
 }
 
 #[test]
@@ -835,6 +937,8 @@ fn remapped_insert_help_and_palette_cancellation_preserve_composer_focus() {
     assert_eq!(trees[2].pos(), "1/4");
 }
 
+// Account scripts use wall-clock pacing so the background cache operations can finish
+// before the next input or snapshot.
 #[test]
 fn fake_account_flow_cancels_retries_connects_signs_out_and_reconnects() {
     let run = Run::new(4);
@@ -843,6 +947,7 @@ fn fake_account_flow_cancels_retries_connects_signs_out_and_reconnects() {
         &[
             "--scene",
             "signed-out",
+            "--realtime",
             "--script",
             &script_path("account-lifecycle"),
         ],
@@ -913,6 +1018,7 @@ fn switching_mailboxes_does_not_reuse_plain_reader_bodies_for_matching_ids() {
         &[
             "--scene",
             "accounts",
+            "--realtime",
             "--script",
             &script_path("account-switch"),
         ],
@@ -971,6 +1077,7 @@ fn unified_inbox_merges_colliding_ids_and_can_filter_by_account() {
         &[
             "--scene",
             "unified-accounts",
+            "--realtime",
             "--script",
             &script_path("unified-accounts"),
         ],
@@ -1100,7 +1207,7 @@ fn appearance_previews_cancels_saves_and_resets_without_acting_on_mail() {
     ]) {
         assert_eq!(tree.has("appearance"), open);
         assert_eq!(tree.pos(), "1/40");
-        assert!(tree.has("reader-empty"));
+        assert!(tree.has("list"));
         assert_eq!(tree.has("initial-t00000"), !compact);
         assert_eq!(
             tree.y("t00001") - tree.y("t00000"),
@@ -1133,7 +1240,7 @@ fn mail_settings_cancel_save_and_reset_without_opening_mail() {
         Some(&path),
     );
     for tree in &trees {
-        assert!(tree.has("reader-empty"));
+        assert!(tree.has("list"));
         assert_eq!(tree.pos(), "1/40");
     }
     assert!(trees[0].all_text().contains("Default email app"));
@@ -1305,6 +1412,7 @@ fn saved_searches_stay_scoped_when_the_active_account_changes() {
         &[
             "--scene",
             "unified-accounts",
+            "--realtime",
             "--script",
             &script_path("saved-search-accounts"),
         ],
@@ -1417,6 +1525,7 @@ fn signature_settings_require_a_single_mailbox_and_follow_account_switches() {
         &[
             "--scene",
             "unified-accounts",
+            "--realtime",
             "--script",
             &script_path("signature-sender"),
         ],
@@ -1660,6 +1769,7 @@ fn snooze_in_all_accounts_hides_only_the_selected_mailbox_copy() {
         &[
             "--scene",
             "unified-accounts",
+            "--realtime",
             "--script",
             &script_path("snooze-accounts"),
         ],
@@ -1731,6 +1841,7 @@ fn snooze_palette_follows_the_thread_owner_after_account_switch() {
         &[
             "--scene",
             "unified-accounts",
+            "--realtime",
             "--script",
             &script_path("snooze-switch"),
         ],

@@ -17,6 +17,7 @@ use crate::state::{Pane, Pick, State, Sync};
 const UNREAD_BOLD: TextStyle = TextStyle::new(13.0, 700.0);
 const MAX_LIST_WIDTH: f32 = 368.0;
 pub(crate) const PANE_HEADER_HEIGHT: f32 = 56.0;
+const STATUS_HEIGHT: f32 = 34.0;
 const PANE_HEADER_PADDING: f32 = 16.0;
 
 pub(crate) fn pane_header(key: &'static str, left_padding: f32) -> El {
@@ -37,10 +38,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some([_, _, _, h]) = cx.layout("reader-viewport") {
         s.reader_h.set(h);
-    }
-    if let Some([_, _, w, h]) = cx.layout("reader") {
-        let head = cx.layout("reader-head").map_or(60.0, |l| l[3]);
-        crate::web::note_size(f64::from(w), f64::from((h - head).max(1.0)));
     }
     let dark = s.settings.theme.dark(cx.system_dark());
     if s.note_theme(dark) {
@@ -78,28 +75,50 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let window_width = cx.window_size().0;
     let header_padding = lights + PANE_HEADER_PADDING;
-    // Keep room for the native buttons and the compact Settings control as the window shrinks.
-    let list_width = (window_width * 0.45)
+    // Drafts and Compose still use a split layout.
+    let split_width = (window_width * 0.45)
         .max(header_padding + 90.0)
         .min(MAX_LIST_WIDTH)
         .min(window_width);
-    let mut root = col().w_full().h_full().fill(t.bg).child(
-        row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(if s.writing.drafts {
-                compose_view::drafts(s, &t, dark, list_width, header_padding)
-            } else {
-                list_pane(s, &t, dark, list_width, header_padding)
-            })
-            .child(if s.writing.editor.is_some() {
-                compose_view::composer(s, &t, dark)
-            } else if s.writing.drafts {
-                compose_view::draft_detail(s, &t)
-            } else {
-                reader::pane(s, &t, dark)
-            }),
+    let list_width = if s.writing.editor.is_some() {
+        split_width
+    } else {
+        window_width
+    };
+    let reader = s.pane == Pane::Reader && s.reader.is_some() && s.writing.editor.is_none();
+    let mut content = row().w_full().grow(1.0).min_h(0.0);
+    if reader {
+        content = content.child(reader::pane(s, &t, dark, header_padding));
+    } else if s.writing.drafts {
+        content = content.child(compose_view::drafts(
+            s,
+            &t,
+            dark,
+            split_width,
+            header_padding,
+        ));
+    } else {
+        content = content.child(list_pane(s, &t, dark, list_width, header_padding));
+    }
+    if s.writing.editor.is_some() {
+        content = content.child(compose_view::composer(s, &t, dark));
+    } else if s.writing.drafts {
+        content = content.child(compose_view::draft_detail(s, &t));
+    }
+    let mut root = col().w_full().h_full().fill(t.bg).child(content);
+    if !s.web.enabled && !s.web.unavailable && crate::web::initialized() {
+        root = root.child(
+            el().key("reader-host")
+                .pin(None, Some(0.0), Some(0.0), None)
+                .size(1.0, 1.0)
+                .native_view_under(&crate::web::host()),
+        );
+    }
+    // Size the prefetched document like the full-width reader while its host is hidden.
+    let mail_height = cx.window_size().1 - full_screen_top - STATUS_HEIGHT;
+    crate::web::note_size(
+        f64::from(window_width),
+        f64::from((mail_height - PANE_HEADER_HEIGHT).max(1.0)),
     );
     if let Some(prompt) = &s.search.prompt {
         root = root.child(search_prompt(prompt, &t));
@@ -363,6 +382,10 @@ fn list_pane(s: &State, t: &Theme, dark: bool, width: f32, header_padding: f32) 
     } else {
         let visual = s.visual_bounds();
         let height = s.settings.density.row_height();
+        let wide = width >= 760.0;
+        let wide_subject_width = wide.then(|| (width * 0.29).min(420.).round() as u16);
+        let inbox = s.uses_inbox_slots();
+        let today = dates::local_day(s.now_ms);
         let list = col()
             // Rune retains measured heights per growth stack. Different densities
             // need independent stacks or old measurements shift restored offsets.
@@ -385,10 +408,27 @@ fn list_pane(s: &State, t: &Theme, dark: bool, width: f32, header_padding: f32) 
                             s,
                             i,
                             dark,
+                            wide_subject_width,
                             visual.is_some_and(|(start, end)| (start..=end).contains(&i)),
                         );
-                        if s.uses_inbox_slots() {
-                            col().h(height).w_full().child(row.key(&thread.id))
+                        if inbox {
+                            col()
+                                .w_full()
+                                .children(inbox_section(s, i, thread.last_date, today).map(
+                                    |section| {
+                                        text(section.label(today))
+                                            .key(format!("date-section-{i}"))
+                                            .role("heading")
+                                            .level(2)
+                                            .w_full()
+                                            .h(26.)
+                                            .pt(6.)
+                                            .px(if wide { 24. } else { 16. })
+                                            .font(type_::LABEL)
+                                            .color(tok::theme(dark).text_secondary)
+                                    },
+                                ))
+                                .child(row.key(&thread.id))
                         } else {
                             row
                         }
@@ -398,7 +438,7 @@ fn list_pane(s: &State, t: &Theme, dark: bool, width: f32, header_padding: f32) 
                 },
             )
             // A far jump shapes the destination band in one frame. These
-            // fixed-height rows need only a small margin around the viewport.
+            // mostly fixed-height rows need only a small margin around the viewport.
             .virtual_overscan(0.5, 0.2)
             .virtual_rows_version(if s.uses_inbox_slots() {
                 (
@@ -407,7 +447,7 @@ fn list_pane(s: &State, t: &Theme, dark: bool, width: f32, header_padding: f32) 
                     dark,
                     s.settings.accent,
                     s.settings.initials,
-                    s.settings.density,
+                    (s.settings.density, wide, today),
                 )
             } else {
                 (
@@ -416,7 +456,7 @@ fn list_pane(s: &State, t: &Theme, dark: bool, width: f32, header_padding: f32) 
                     dark,
                     s.settings.accent,
                     s.settings.initials,
-                    s.settings.density,
+                    (s.settings.density, wide, today),
                 )
             })
             .on_visible_rows(|s: &mut State, r| s.on_visible(r));
@@ -430,33 +470,8 @@ fn list_pane(s: &State, t: &Theme, dark: bool, width: f32, header_padding: f32) 
             })
             .child(list)
     };
-    let accent = s.settings.accent.color(dark);
     let mut list = col().key("list").w(width).h_full().fill(t.card);
-    let show_settings_text = width - header_padding >= 248.0;
-    let settings_button = || {
-        row()
-            .key("customize")
-            .role("button")
-            .label("Settings")
-            .help("Settings")
-            .help_keys(["⌘", ","])
-            .center_y()
-            .gap(6.)
-            .px(10.)
-            .py(6.)
-            .radius(8.)
-            .fill(t.bg)
-            .hover(t.hover)
-            .child(rune::icon(&SLIDERS, 16.).color(accent))
-            .children(show_settings_text.then(|| text("Settings").font(type_::LABEL).color(t.text)))
-            .children(
-                show_settings_text.then(|| text("⌘,").font(type_::LABEL).color(t.text_secondary)),
-            )
-            .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                let fx = s.open_settings();
-                keys::apply(s, fx, tx);
-            })
-    };
+    let settings_button = || settings_button(s, t, dark, width >= 600.);
     if let Some(results) = &s.search.results {
         let scope = if results.remote_status == RemoteStatus::Unavailable {
             "Local search"
@@ -541,6 +556,8 @@ fn list_pane(s: &State, t: &Theme, dark: bool, width: f32, header_padding: f32) 
                 .child(
                     text(s.mailbox.title())
                         .key("mailbox-title")
+                        .role("heading")
+                        .level(1)
                         .font(TextStyle::new(21., 700.))
                         .color(t.text)
                         .truncate()
@@ -555,6 +572,30 @@ fn list_pane(s: &State, t: &Theme, dark: bool, width: f32, header_padding: f32) 
         );
     }
     list.child(body)
+}
+
+pub(crate) fn settings_button(s: &State, t: &Theme, dark: bool, show_text: bool) -> El {
+    let accent = s.settings.accent.color(dark);
+    row()
+        .key("customize")
+        .role("button")
+        .label("Settings")
+        .help("Settings")
+        .help_keys(["⌘", ","])
+        .center_y()
+        .gap(6.)
+        .px(10.)
+        .py(6.)
+        .radius(8.)
+        .fill(t.bg)
+        .hover(t.hover)
+        .child(rune::icon(&SLIDERS, 16.).color(accent))
+        .children(show_text.then(|| text("Settings").font(type_::LABEL).color(t.text)))
+        .children(show_text.then(|| text("⌘,").font(type_::LABEL).color(t.text_secondary)))
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            let fx = s.open_settings();
+            keys::apply(s, fx, tx);
+        })
 }
 
 static SLIDERS: rune::Icon = rune::Icon {
@@ -591,7 +632,29 @@ const WHO_CHARS: usize = 64;
 const SUBJECT_CHARS: usize = 88;
 const SNIPPET_CHARS: usize = 88;
 
-fn thread_row(s: &State, i: usize, dark: bool, in_visual: bool) -> El {
+fn inbox_section(
+    s: &State,
+    i: usize,
+    timestamp: i64,
+    today: chrono::NaiveDate,
+) -> Option<dates::InboxSection> {
+    let section = dates::InboxSection::at(timestamp, today, &Local)?;
+    if i == 0 {
+        return Some(section);
+    }
+    // At a paging edge the previous row may be unknown. Wait until it is loaded.
+    let previous = s.row_at(i - 1)?;
+    (dates::InboxSection::at(previous.last_date, today, &Local) != Some(section)).then_some(section)
+}
+
+fn thread_row(
+    s: &State,
+    i: usize,
+    dark: bool,
+    wide_subject_width: Option<u16>,
+    in_visual: bool,
+) -> El {
+    let wide = wide_subject_width.is_some();
     let th = s.row_at(i).expect("checked by the caller");
     let sel = s.listing_selected() == Some(th.id.as_str());
     let marked = s.listing_marked().contains(&th.id);
@@ -634,7 +697,7 @@ fn thread_row(s: &State, i: usize, dark: bool, in_visual: bool) -> El {
         ),
         &th.senders,
         &th.subject,
-        s.pane == Pane::Reader,
+        (s.pane == Pane::Reader, wide_subject_width),
     );
     memo(th.id.clone(), version, || {
         let t = tok::theme(dark);
@@ -680,17 +743,114 @@ fn thread_row(s: &State, i: usize, dark: bool, in_visual: bool) -> El {
         };
         let compact = s.settings.density == crate::settings::Density::Compact;
         let accent = s.settings.accent.color(dark);
-        let initial = who
-            .chars()
-            .find(|c| c.is_alphanumeric())
-            .unwrap_or('?')
-            .to_ascii_uppercase();
-        let size = if compact { 28. } else { 34. };
-        let monogram = crate::settings::Accent::ALL[initial as usize % 4].color(dark);
+        let sender = text(who).font(style).color(t.text).truncate_fade();
+        let indicator = if !marker.is_empty() {
+            Some(
+                text(marker)
+                    .key(format!("rowmark-{}", th.id))
+                    .font(type_::LABEL)
+                    .color(accent),
+            )
+        } else {
+            unread.then(|| el().size(7., 7.).radius(4.).fill(accent))
+        };
+        let remote_badge = remote.then(|| {
+            text("Gmail")
+                .key(format!("remote-{}", th.id))
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+        });
+        let date = text(date.clone())
+            .key(if wake {
+                format!("snooze-until-{}", th.id)
+            } else {
+                format!("date-{}", th.id)
+            })
+            .font(type_::LABEL)
+            .color(t.text_secondary);
+        let account_width = if wide { 132. } else { 160. };
+        let account = owner.map(|owner| {
+            text(owner.to_owned())
+                .key(format!("owner-{}", th.id))
+                .label(owner)
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .max_w(account_width)
+                .truncate()
+        });
+        let snippet = || {
+            text(crate::text::clip(excerpt, SNIPPET_CHARS))
+                .font(if wide {
+                    TextStyle::new(13., 400.)
+                } else {
+                    type_::LABEL
+                })
+                .color(t.text_secondary)
+                .truncate_fade()
+        };
+        let content = if let Some(subject_width) = wide_subject_width {
+            row()
+                .grow(1.)
+                .min_w(0.)
+                .center_y()
+                .gap(12.)
+                .child(
+                    row()
+                        .w(180.)
+                        .gap(6.)
+                        .center_y()
+                        .child(sender.grow(1.).min_w(0.))
+                        .children(indicator),
+                )
+                .child(
+                    row()
+                        .grow(1.)
+                        .min_w(0.)
+                        .center_y()
+                        .gap(10.)
+                        .child(subject().max_w(f32::from(subject_width)).min_w(0.))
+                        .child(snippet().grow(1.).min_w(0.)),
+                )
+                .children(remote_badge)
+                .child(
+                    col()
+                        .w(if owner.is_some() { account_width } else { 96. })
+                        .items_end()
+                        .child(date)
+                        .children(account),
+                )
+        } else {
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.)
+                        .center_y()
+                        .child(sender.grow(1.))
+                        .children(indicator)
+                        .children(remote_badge)
+                        .child(date),
+                )
+                .children((!compact).then(subject))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.)
+                        .center_y()
+                        .child(
+                            if compact { subject() } else { snippet() }
+                                .grow(1.)
+                                .min_w(0.),
+                        )
+                        .children(account),
+                )
+        };
         row()
             .w_full()
             .h(s.settings.density.row_height())
-            .px(8.)
+            .px(if wide { 16. } else { 8. })
             .center_y()
             .child(
                 row()
@@ -709,88 +869,12 @@ fn thread_row(s: &State, i: usize, dark: bool, in_visual: bool) -> El {
                         let fx = s.click_thread(&id);
                         keys::apply(s, fx, tx);
                     })
-                    .children(s.settings.initials.then(|| {
-                        el().key(format!("initial-{}", th.id))
-                            .size(size, size)
-                            .center()
-                            .radius(size / 2.)
-                            .fill(monogram.alpha(0.12))
-                            .child(text(initial.to_string()).font(UNREAD_BOLD).color(monogram))
-                    }))
-                    .child(
-                        col()
-                            .grow(1.)
-                            .min_w(0.)
-                            .child(
-                                row()
-                                    .w_full()
-                                    .gap(8.)
-                                    .center_y()
-                                    .child(
-                                        text(who)
-                                            .font(style)
-                                            .color(t.text)
-                                            .truncate_fade()
-                                            .grow(1.0),
-                                    )
-                                    .children(if !marker.is_empty() {
-                                        Some(
-                                            text(marker)
-                                                .key(format!("rowmark-{}", th.id))
-                                                .font(type_::LABEL)
-                                                .color(accent),
-                                        )
-                                    } else if unread {
-                                        Some(el().size(7., 7.).radius(4.).fill(accent))
-                                    } else {
-                                        None
-                                    })
-                                    .children(remote.then(|| {
-                                        text("Gmail")
-                                            .key(format!("remote-{}", th.id))
-                                            .font(type_::LABEL)
-                                            .color(t.text_secondary)
-                                    }))
-                                    .child(
-                                        text(date.clone())
-                                            .key(if wake {
-                                                format!("snooze-until-{}", th.id)
-                                            } else {
-                                                format!("date-{}", th.id)
-                                            })
-                                            .font(type_::LABEL)
-                                            .color(t.text_secondary),
-                                    ),
-                            )
-                            .children((!compact).then(subject))
-                            .child(
-                                row()
-                                    .w_full()
-                                    .gap(8.)
-                                    .center_y()
-                                    .child(
-                                        if compact {
-                                            subject()
-                                        } else {
-                                            text(crate::text::clip(excerpt, SNIPPET_CHARS))
-                                                .font(type_::LABEL)
-                                                .color(t.text_secondary)
-                                                .truncate_fade()
-                                        }
-                                        .grow(1.)
-                                        .min_w(0.),
-                                    )
-                                    .children(owner.map(|owner| {
-                                        text(owner.to_owned())
-                                            .key(format!("owner-{}", th.id))
-                                            .label(owner)
-                                            .font(type_::LABEL)
-                                            .color(t.text_secondary)
-                                            .max_w(160.)
-                                            .truncate()
-                                    })),
-                            ),
-                    ),
+                    .children(
+                        s.settings
+                            .initials
+                            .then(|| crate::avatar::view(&th.id, &th.senders, compact)),
+                    )
+                    .child(content),
             )
     })
 }
@@ -970,7 +1054,7 @@ fn status_line(s: &State, t: &Theme, dark: bool) -> El {
     row()
         .key("status")
         .w_full()
-        .h(34.0)
+        .h(STATUS_HEIGHT)
         .px(12.0)
         .gap(14.0)
         .center_y()

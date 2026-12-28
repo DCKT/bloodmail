@@ -204,8 +204,9 @@ pub(crate) fn load_mailbox_in_background(
     }
 }
 
-pub(crate) fn load_unified_in_background(
-    sources: Vec<(std::path::PathBuf, String)>,
+pub(crate) fn load_index_in_background(
+    sources: Vec<(std::path::PathBuf, Option<String>)>,
+    deadlines: Option<Vec<String>>,
     handle: AppHandle<State>,
     mailbox: crate::state::MailboxView,
     epoch: u64,
@@ -214,33 +215,31 @@ pub(crate) fn load_unified_in_background(
     if std::thread::Builder::new()
         .name("rune-mail-mailbox".into())
         .spawn(move || {
-            let read = || -> mail_core::Result<Vec<(Cursor, bool)>> {
-                let mut rows = Vec::new();
-                for (path, owner) in sources {
-                    let db = Store::open_readonly(&path)?;
-                    rows.extend(db.mailbox_index(mailbox.scope())?.into_iter().map(
-                        |(mut cursor, unread)| {
-                            cursor.thread_id = crate::unified::qualified(&owner, &cursor.thread_id);
-                            (cursor, unread)
-                        },
-                    ));
-                }
-                rows.sort_by(|(a, _), (b, _)| {
-                    b.last_date
-                        .cmp(&a.last_date)
-                        .then_with(|| b.thread_id.cmp(&a.thread_id))
-                });
-                Ok(rows)
+            let read = || {
+                let stores = sources
+                    .into_iter()
+                    .map(|(path, owner)| Store::open_readonly(&path).map(|db| (owner, db)))
+                    .collect::<mail_core::Result<Vec<_>>>()?;
+                crate::unified::read_index(
+                    stores.iter().map(|(owner, db)| (owner.as_deref(), db)),
+                    mailbox.scope(),
+                    deadlines.as_deref(),
+                )
             };
-            let result = read();
+            let result = read().map(MailboxIndex::from);
             handle.update_if(move |s, tx| {
                 if s.unread_epoch != epoch {
                     return false;
                 }
                 match result {
                     Ok(rows) => {
-                        s.install_mailbox_index(rows.into());
-                        if let Some(id) = s.listing_selected() {
+                        s.install_mailbox_index(rows);
+                        if s.pane == crate::state::Pane::List
+                            && !s.writing.drafts
+                            && s.writing.editor.is_none()
+                            && s.search.results.is_none()
+                            && let Some(id) = s.listing_selected()
+                        {
                             keys::apply(s, vec![crate::reduce::Effect::ScrollList(id.into())], tx);
                         }
                     }

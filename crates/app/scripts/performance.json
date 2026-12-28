@@ -6,5 +6,11 @@
   {"t":1.6,"type":"mark","name":"bottom"},
   {"t":1.8,"type":"type","text":"gg"},
   {"t":2.0,"type":"type","text":"20000j","every":0.033},
-  {"t":2.45,"type":"mark","name":"jump"}
+  {"t":2.45,"type":"mark","name":"jump"},
+  {"t":2.6,"type":"type","text":"gg"},
+  {"t":2.9,"type":"type","text":"G"},
+  {"t":3.2,"type":"mark","name":"bottom-again"},
+  {"t":3.4,"type":"type","text":"gg"},
+  {"t":3.6,"type":"type","text":"20000j","every":0.033},
+  {"t":4.05,"type":"mark","name":"jump-again"}
 ]

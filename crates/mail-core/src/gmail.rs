@@ -749,6 +749,12 @@ pub(crate) struct GmailDraft {
     pub message: MessageMeta,
 }
 
+impl GmailDraft {
+    fn has_ids(&self) -> bool {
+        !self.id.trim().is_empty() && !self.message.id.trim().is_empty()
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DraftPage {
@@ -804,7 +810,7 @@ impl GmailClient {
         Ok(matches
             .messages
             .into_iter()
-            .next()
+            .find(|message| !message.id.trim().is_empty())
             .map(|message| message.thread_id))
     }
 
@@ -814,6 +820,10 @@ impl GmailClient {
         let mut query = vec![];
         loop {
             let page: DraftPage = self.get("drafts", &query, 5., &self.retry).await?;
+            // Missing IDs cannot establish that a cached draft was deleted.
+            if page.drafts.iter().any(|d| !d.has_ids()) {
+                return Err(Error::Decode("missing Gmail draft or message ID".into()));
+            }
             out.extend(page.drafts);
             let Some(token) = page.next_page_token else {
                 return Ok(out);
@@ -843,23 +853,32 @@ impl GmailClient {
                 )
                 .await
             {
-                Ok(response) => Ok(response.json().await.ok()),
+                Ok(response) => Ok(response
+                    .json::<GmailDraft>()
+                    .await
+                    .ok()
+                    .filter(GmailDraft::has_ids)),
                 Err(RequestError::Uncertain(_)) => Ok(None),
                 Err(error) => Err(error.into()),
             },
-            Some(id) => Ok(Some(
-                self.request(
-                    reqwest::Method::PUT,
-                    &format!("drafts/{id}"),
-                    &[],
-                    Some(&body),
-                    15.,
-                    RequestRetry::Idempotent(&self.retry),
-                )
-                .await?
-                .json()
-                .await?,
-            )),
+            Some(id) => {
+                let draft: GmailDraft = self
+                    .request(
+                        reqwest::Method::PUT,
+                        &format!("drafts/{id}"),
+                        &[],
+                        Some(&body),
+                        15.,
+                        RequestRetry::Idempotent(&self.retry),
+                    )
+                    .await?
+                    .json()
+                    .await?;
+                if !draft.has_ids() || draft.id != id {
+                    return Err(Error::Decode("unexpected Gmail draft identity".into()));
+                }
+                Ok(Some(draft))
+            }
         }
     }
 

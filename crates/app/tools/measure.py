@@ -11,8 +11,12 @@ import subprocess
 import sys
 import tempfile
 
+densities = ("comfortable", "compact")
+if sys.argv[-1] == "--compact-first":
+    densities = densities[::-1]
+    sys.argv.pop()
 if len(sys.argv) != 4:
-    sys.exit("usage: measure.py TOOLING_BINARY SYNTHETIC_DB OUTPUT_PARENT")
+    sys.exit("usage: measure.py TOOLING_BINARY SYNTHETIC_DB OUTPUT_PARENT [--compact-first]")
 binary, fixture, parent = (Path(arg).resolve() for arg in sys.argv[1:])
 scratch = (Path(__file__).resolve().parents[3] / "target" / "tmp").resolve()
 if not fixture.is_relative_to(scratch) or not parent.is_relative_to(scratch):
@@ -54,21 +58,59 @@ def run(*args):
 def quantile(values, q):
     return sorted(values)[math.ceil(len(values) * q) - 1]
 
-for density in ("comfortable", "compact"):
+def check_view(tree, density, position):
+    rows = json.loads(tree.read_text())["elements"]
+    elements = {row["key"]: row for row in rows if "key" in row}
+    label = f"{density} at {position} in {tree.name}"
+    selected = f"t{position - 1:05d}"
+    if elements["status-pos"]["text"] != f"{position}/100000" or selected not in elements:
+        sys.exit(f"Wrong selection for {label}")
+    _, top, _, height = elements["list-viewport"]["rect"]
+    bottom = top + height
+    _, y, _, step = elements[selected]["rect"]
+    if y < top - 0.1 or y + step > bottom + 0.1:
+        sys.exit(f"Selected thread is clipped for {label}")
+    # Check every intersecting slot, including partial rows at either edge.
+    for offset in range(math.floor((top - y + 0.1) / step), math.ceil((bottom - y - 0.1) / step)):
+        key = f"t{position - 1 + offset:05d}"
+        row = elements.get(key)
+        if not row or abs(row["rect"][1] - y - offset * step) > 0.1:
+            sys.exit(f"Missing or misplaced {key} for {label}")
+        children = [el for el in rows if el["path"].startswith(row["path"] + "/")]
+        index = position - 1 + offset
+        fixed = ("Welcome to rune-mail", "HTML only newsletter", "A long read")
+        has_button = any(el["role"] == "button" for el in children)
+        has_subject = any(
+            el.get("text") and (
+                el["text"] == fixed[index] if index < len(fixed)
+                else re.search(rf"#{index}(?:$|:)", el["text"])
+            )
+            for el in children
+        )
+        if not has_button or not has_subject:
+            sys.exit(f"Missing action or subject for {key} for {label}")
+
+
+print("First means first sample per density. Binary and fixture preflight warm caches. No cache flush.")
+for density in densities:
     (output / "settings.toml").write_text(f'density = "{density}"\n')
     startup = []
     for trial in range(5):
-        result = run("--first-pixels")
+        tree = output / f"{density}-launch-{trial}.json"
+        result = run("--first-pixels", "--tree", tree, "--tree-at", "0")
         raw = result.stdout + result.stderr
         (output / f"{density}-startup-{trial}.log").write_text(raw)
         match = re.search(r"rune-first-pixels (\{[^\n]*\})", raw)
         entry = json.loads(match[1])
+        if not entry["pixel_bytes"]:
+            sys.exit("Empty first frame")
+        check_view(tree, density, 1)
         entry["rss_mib"] = int(re.search(r"(\d+)\s+maximum resident set size", raw)[1]) / 2**20
         startup.append(entry)
     print(density)
-    for field in ("headless_ms", "state_ms", "rss_mib"):
-        values = [entry[field] for entry in startup]
-        print(f"  {field}: median {statistics.median(values):.2f}, max {max(values):.2f}")
+    for field in ("headless_ms", "state_ms", "frame_cpu_ms", "readback_ms", "rss_mib"):
+        first, *again = [entry[field] for entry in startup]
+        print(f"  {field}: first {first:.2f}, next 4 median {statistics.median(again):.2f}, max {max(again):.2f}")
     trace = output / f"{density}.jsonl"
     result = run("--script", script, "--trace", trace)
     raw = result.stdout + result.stderr
@@ -77,16 +119,15 @@ for density in ("comfortable", "compact"):
     print(f"  scripted peak RSS: {rss_mib:.1f} MiB")
     frames = [json.loads(line) for line in trace.read_text().splitlines()]
     frames = [frame for frame in frames if "quality" in frame]
-    for label, lo, hi in (("ordinary", 300, 1030), ("bottom", 1300, 1599), ("jump", 2150, 2449)):
+    for label, lo, hi in (
+        ("ordinary", 300, 1030), ("first G", 1300, 1599), ("first 20000j", 2150, 2449),
+        ("repeat G", 2900, 3199), ("repeat 20000j", 3750, 4049),
+    ):
         values = [f["quality"]["cpu_ms"] for f in frames if lo <= f["t"] <= hi]
         print(f"  {label} frame CPU: p50 {statistics.median(values):.3f}, p95 {quantile(values, .95):.3f}, max {max(values):.3f} ms")
     tree = output / f"{density}-selection.json"
-    run("--script", script, "--tree", tree, "--tree-at", "mark:ordinary,mark:bottom,mark:jump")
-    for i, (position, key) in enumerate(((21, "t00020"), (100000, "t99999"), (20001, "t20000"))):
-        result = json.loads(tree.with_name(f"{tree.stem}.{i}.json").read_text())
-        elements = {row.get("key"): row for row in result["elements"]}
-        if elements["status-pos"]["text"] != f"{position}/100000" or key not in elements:
-            sys.exit(f"Selection check failed for {density} at position {position}")
-        _, y, _, height = elements[key]["rect"]
-        if y >= 694 or y + height <= 0:
-            sys.exit(f"Selected row is offscreen for {density} at position {position}")
+    run("--script", script, "--tree", tree, "--tree-at",
+        "mark:ordinary,mark:bottom,mark:jump,mark:bottom-again,mark:jump-again")
+    for i, position in enumerate((21, 100000, 20001, 100000, 20001)):
+        check_view(tree.with_name(f"{tree.stem}.{i}.json"), density, position)
+    print("  All 5 launches and 5 navigation checkpoints passed")

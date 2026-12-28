@@ -496,6 +496,44 @@ fn changed(s: &mut State, ids: &[&str]) {
 }
 
 #[test]
+fn jumps_cover_the_visible_inbox_without_fetching_both_adjacent_pages() {
+    use app::settings::Density;
+    let f = fx(1200);
+    for (density, visible) in [(Density::Comfortable, 10), (Density::Compact, 13)] {
+        let mut s = state(&f);
+        s.settings.density = density;
+        s.on_visible(0..visible);
+        for (keys, target, top) in [
+            ("G", 1199, 1200 - visible),
+            ("gg", 0, 0),
+            ("700j", 700, 701 - visible),
+            ("400k", 300, 300),
+        ] {
+            press(&mut s, keys);
+            assert_eq!(s.selected_index(), Some(target));
+            assert!(s.win.rows.len() <= 2 * (visible + 4));
+            assert!(!s.on_visible(top..top + visible));
+            for i in top..top + visible {
+                assert_eq!(s.win.get(i).unwrap().id, format!("t{i:05}"));
+            }
+        }
+        let start = s.win.base;
+        let end = s.win.end();
+        assert!(s.on_visible(start + 1..start + 1 + visible));
+        assert!(s.win.base < start);
+        assert_eq!(s.win.end(), end);
+        let new_start = s.win.base;
+        assert!(s.on_visible(end - visible - 1..end - 1));
+        assert_eq!(s.win.base, new_start);
+        assert!(s.win.end() > end);
+        for i in new_start..s.win.end() {
+            assert_eq!(s.win.get(i).unwrap().id, format!("t{i:05}"));
+        }
+        assert_eq!(sel(&s), "t00300");
+    }
+}
+
+#[test]
 fn a_big_mailbox_is_windowed_and_jumps_do_not_page_everything() {
     let f = fx(1200);
     let mut s = state(&f);

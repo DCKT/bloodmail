@@ -81,7 +81,7 @@ const GROUPS: &[(&str, &[Choice])] = &[
         "Row spacing",
         &[D(Density::Comfortable), D(Density::Compact)],
     ),
-    ("Sender initials", &[I(true), I(false)]),
+    ("Sender avatars", &[I(true), I(false)]),
 ];
 
 impl Choice {

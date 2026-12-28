@@ -28,6 +28,9 @@ fn windowed_list_stays_cheap() {
         ms(t),
         s.total
     );
+    if s.total == 100_000 {
+        profile_destinations(s.db.as_ref().unwrap());
+    }
     let t = Instant::now();
     s.load_unread_sync();
     println!("unread set load (background in the app): {:.2} ms", ms(t));
@@ -38,6 +41,7 @@ fn windowed_list_stays_cheap() {
         }
         ms(t)
     };
+    s.on_visible(0..10);
     println!("first G: {:.2} ms", press(&mut s, "G"));
     println!("gg: {:.2} ms", press(&mut s, "gg"));
     println!("G again: {:.2} ms", press(&mut s, "G"));
@@ -91,4 +95,36 @@ fn windowed_list_stays_cheap() {
         full_reload: true,
     });
     println!("full_reload (with unread recount): {:.2} ms", ms(t));
+}
+
+// Compare different page sizes on disjoint parts of the synthetic fixture.
+// Re-read each page immediately to separate first access from warm reads.
+fn profile_destinations(db: &Store) {
+    for (offset, limit) in [
+        (12_000, 100),
+        (19_000, 28),
+        (32_000, 28),
+        (39_000, 100),
+        (63_000, 100),
+        (70_000, 28),
+        (82_000, 28),
+        (89_000, 100),
+    ] {
+        for trial in ["first", "repeat"] {
+            let t = Instant::now();
+            let after = db
+                .thread_cursor_at_in("INBOX", offset - 1, 100_000)
+                .unwrap()
+                .unwrap();
+            let seek = ms(t);
+            let t = Instant::now();
+            let rows = db.list_threads("INBOX", limit, Some(&after)).unwrap();
+            let fetch = ms(t);
+            assert_eq!(rows.len(), limit as usize);
+            assert_eq!(rows[0].id, format!("t{offset:05}"));
+            println!(
+                "{trial} offset {offset}, {limit} rows: cursor {seek:.2} ms, summaries {fetch:.2} ms"
+            );
+        }
+    }
 }

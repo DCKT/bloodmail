@@ -669,3 +669,6 @@ async fn rich_direct_send_retries_the_same_snapshot_and_restores_it_on_failure()
     assert!(s.list_outbox().unwrap().is_empty());
     assert!(h.shutdown_wait(TIMEOUT));
 }
+
+#[path = "drafts/recovery.rs"]
+mod recovery;

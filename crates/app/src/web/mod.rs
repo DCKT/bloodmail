@@ -970,7 +970,7 @@ pub fn sync_dark() {
 
 /// After a frame presented: applies a changed appearance, and once Rune's container is in the
 /// window moves the pool's views in so the reader may use them. The host (`NativeView`) is mounted
-/// from the first frame on (see `reader::pane`), so `in_window` turns true here without any
+/// from the first frame on (see `view::view`), so `in_window` turns true here without any
 /// reader being open.
 pub fn on_frame() {
     use rune::raw_window_handle::{HasWindowHandle, RawWindowHandle};

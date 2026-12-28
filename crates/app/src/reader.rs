@@ -9,140 +9,88 @@ use crate::state::{BodyState, Pane, Reader, State};
 use crate::text::{body_text, display_name};
 use chrono::Local;
 
-pub fn pane(s: &State, t: &Theme, dark: bool) -> El {
-    let mut base = col().key("reader").grow(1.0).h_full().min_w(0.0).fill(t.bg);
-    // Until the pool attaches, a 1x1 host is mounted: the window adopts the container only after a
-    // frame that contains it. After that the host is mounted only in the viewport, because Rune
-    // resizes the views to its container and a mounted 1x1 host would shrink them (an unmounted
-    // container is just hidden, and `in_window` stays true).
-    if crate::web::initialized() && !s.web.enabled && !s.web.unavailable {
-        base = base.child(
-            el().key("reader-host")
-                .size(1.0, 1.0)
-                .native_view_under(&crate::web::host()),
-        );
-    }
-    let Some(r) = &s.reader else {
-        static MAIL: rune::Icon = rune::Icon {
-            name: "mail-outline",
-            view: 24.,
-            body: r#"<rect x="2" y="4.5" width="20" height="15" rx="3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3 6L11 12Q12 13 13 12L21 6" fill="none" stroke="currentColor" stroke-width="1.6"/>"#,
-        };
-        let accent = s.settings.accent.color(dark);
-        let shortcuts = memo(
-            "mail-shortcuts",
-            (dark, s.preset == keymap::Preset::Vim),
-            || {
-                let mut shortcuts = col().gap(10.).w(220.).py(12.);
-                use keymap::{Action, Context, Mode};
-                for (label, action) in [
-                    ("Open conversation", Action::OpenThread),
-                    ("Compose", Action::Compose),
-                    ("Search mail", Action::Search),
-                    ("Command palette", Action::Palette),
-                ] {
-                    if let Some(binding) =
-                        crate::help::bound(s.engine.keymap(), Mode::Normal, Context::List, action)
-                    {
-                        let binding = match binding.as_str() {
-                            "<D-k>" => "⌘K",
-                            "<Enter>" => "↵",
-                            _ => &binding,
-                        };
-                        shortcuts = shortcuts.child(
-                            row()
-                                .w_full()
-                                .center_y()
-                                .child(
-                                    text(label)
-                                        .font(type_::BODY)
-                                        .color(t.text_secondary)
-                                        .grow(1.),
-                                )
-                                .child(
-                                    text(binding.to_owned())
-                                        .font(type_::LABEL)
-                                        .color(t.text)
-                                        .px(8.)
-                                        .py(4.)
-                                        .fill(t.card)
-                                        .radius(6.)
-                                        .border(1., t.card_border),
-                                ),
-                        );
-                    }
-                }
-                shortcuts
-            },
-        );
-        return base
-            .child(
-                el().key("reader-window-drag")
-                    .pin(Some(0.0), Some(0.0), Some(0.0), None)
-                    .h(crate::view::PANE_HEADER_HEIGHT)
-                    .window_drag(),
-            )
-            .center()
-            .gap(12.)
-            .child(
-                el().size(64., 64.)
-                    .radius(20.)
-                    .center()
-                    .fill(accent.alpha(0.12))
-                    .child(rune::icon(&MAIL, 34.).color(accent)),
-            )
-            .child(
-                text("Select a conversation")
-                    .key("reader-empty")
-                    .font(TextStyle::new(22., 650.))
-                    .color(t.text),
-            )
-            .child(shortcuts);
-    };
+pub fn pane(s: &State, t: &Theme, dark: bool, header_padding: f32) -> El {
+    let r = s.reader.as_ref().expect("reader shown");
     let sum = &r.detail.summary;
-    let head = col()
-        .key("reader-head")
-        .w_full()
-        .px(22.0)
-        .py(14.0)
-        .gap(2.0)
+    let back = row()
+        .key("reader-back")
+        .role("button")
+        .label("Back to list")
+        .help("Back to list")
+        .center_y()
+        .px(10.)
+        .py(6.)
+        .radius(8.)
+        .fill(t.bg)
+        .hover(t.hover)
+        .child(text("‹  Back").font(type_::BODY).color(t.text))
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            if s.mailbox_idle() {
+                let fx = s.apply_action(keymap::Action::BackToList, 1, false);
+                crate::keys::apply(s, fx, tx);
+            }
+        });
+    let head = crate::view::pane_header("reader-head", header_padding)
         .fill(t.card)
-        .window_drag()
+        .child(back)
         .child(
-            text(sum.subject.clone())
-                .key("reader-subject")
-                .font(TextStyle::new(19., 650.))
-                .color(t.text)
-                .truncate(),
-        )
-        .child(
-            row()
-                .gap(10.0)
-                .center_y()
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(2.)
                 .child(
-                    text(format!(
-                        "{} message{}",
-                        r.detail.messages.len(),
-                        if r.detail.messages.len() == 1 {
-                            ""
-                        } else {
-                            "s"
-                        }
-                    ))
-                    .key("reader-count")
-                    .font(type_::LABEL)
-                    .color(t.text_secondary),
+                    text(sum.subject.clone())
+                        .key("reader-subject")
+                        .font(TextStyle::new(19., 650.))
+                        .color(t.text)
+                        .truncate(),
                 )
-                .children(crate::attachments::button(r, t))
-                .children(crate::unified::split(&sum.id).0.map(|owner| {
-                    text(owner.to_owned())
-                        .key("reader-account")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary)
-                        .truncate()
-                })),
+                .child(
+                    row()
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            text(format!(
+                                "{} message{}",
+                                r.detail.messages.len(),
+                                if r.detail.messages.len() == 1 {
+                                    ""
+                                } else {
+                                    "s"
+                                }
+                            ))
+                            .key("reader-count")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                        )
+                        .children(crate::attachments::button(r, t))
+                        .children(crate::unified::split(&sum.id).0.map(|owner| {
+                            text(owner.to_owned())
+                                .key("reader-account")
+                                .font(type_::LABEL)
+                                .color(t.text_secondary)
+                                .min_w(0.)
+                                .truncate()
+                        })),
+                ),
+        )
+        .children(crate::snooze::header(s, t))
+        .children(
+            s.mailbox_idle()
+                .then(|| crate::saved_search::bookmark(s, t)),
+        )
+        .children(
+            s.mailbox_idle()
+                .then(|| crate::view::settings_button(s, t, dark, false)),
         );
-    base.child(head).child(body(s, r, t, dark))
+    col()
+        .key("reader")
+        .grow(1.)
+        .h_full()
+        .min_w(0.)
+        .fill(t.bg)
+        .child(head)
+        .child(body(s, r, t, dark))
 }
 
 /// The viewport under the reader header: the hosted document, an empty viewport while it is still

@@ -415,6 +415,17 @@ impl Store {
             changed = true;
         }
         for remote in missing {
+            // Older clients could mark a create clean without a usable remote
+            // ID. Its absence from a listing proves nothing about that copy.
+            if remote.trim().is_empty() {
+                changed |= tx.execute(
+                    "UPDATE drafts SET state='failed',remote_id=NULL,remote_message=NULL,due=NULL,
+                     failure='Missing draft ID. Check Gmail Drafts before editing the local copy.'
+                     WHERE remote_id=? AND state='clean'",
+                    [&remote],
+                )? != 0;
+                continue;
+            }
             tx.execute(
                 "DELETE FROM drafts WHERE remote_id=? AND state IN ('clean','delete')",
                 [&remote],
@@ -517,5 +528,66 @@ mod tests {
         ));
         assert_eq!(s.list_outbox().unwrap()[0].2.body, "latest");
         assert!(s.edit(Edit::Save(Box::new(d), None), 10_000).is_err());
+    }
+    #[test]
+    fn version_five_queue_without_markers_keeps_deadlines_and_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        for migration in &super::super::MIGRATIONS[..5] {
+            db.execute_batch(migration).unwrap();
+        }
+        db.pragma_update(None, "user_version", 5).unwrap();
+        let mut d = Draft::new();
+        d.to.push("to@example.com".into());
+        d.body = "older payload".into();
+        let mut legacy = serde_json::to_value(&d).unwrap();
+        legacy.as_object_mut().unwrap().remove("attachments");
+        db.execute(
+            "INSERT INTO drafts(id,content,updated_at,state,due,send_id,send_at)
+                    VALUES(?,?,0,'send',100,'17',100)",
+            params![d.id, legacy.to_string()],
+        )
+        .unwrap();
+        drop(db);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(
+            s.outbox_status(SendId(17)).unwrap(),
+            Some(OutboxStatus::Pending)
+        );
+        assert!(s.claim_draft_work(99).unwrap().is_none());
+        let work = s.claim_draft_work(101).unwrap().unwrap();
+        assert_eq!(work.draft, d);
+        assert_eq!(work.send, Some((SendId(17), 100)));
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.interrupted_drafts().unwrap(), [(d.id, Some(SendId(17)))]);
+        assert!(s.claim_draft_work(200).unwrap().is_none());
+    }
+
+    #[test]
+    fn missing_invalid_remote_id_preserves_legacy_local_copy_without_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut s = Store::open(&path).unwrap();
+        let d = Draft::new();
+        let other = Draft::new();
+        for (draft, remote) in [(&d, ""), (&other, "valid")] {
+            s.conn
+                .execute(
+                    "INSERT INTO drafts(id,content,updated_at,state,remote_id,remote_message)
+                            VALUES(?,?,0,'clean',?,'msg')",
+                    params![draft.id, serde_json::to_string(draft).unwrap(), remote],
+                )
+                .unwrap();
+        }
+        s.reconcile(HashSet::from(["".into(), "valid".into()]), vec![])
+            .unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.list_drafts().unwrap(), std::slice::from_ref(&d));
+        assert!(s.draft_failure(&d.id).unwrap().is_some());
+        assert!(s.remote_versions().unwrap().is_empty());
+        assert!(s.claim_draft_work(i64::MAX).unwrap().is_none());
     }
 }

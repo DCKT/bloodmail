@@ -144,7 +144,15 @@ const WINDOW_LIMIT: usize = 5 * PAGE as usize;
 
 impl State {
     pub(crate) fn uses_mailbox_index(&self) -> bool {
-        self.snoozes.indexed || self.unified.enabled || self.mailbox != MailboxView::Inbox
+        self.snoozes.indexed || self.uses_visible_index()
+    }
+
+    fn uses_visible_index(&self) -> bool {
+        self.unified.enabled || self.mailbox != MailboxView::Inbox
+    }
+
+    fn dense_inbox(&self) -> bool {
+        self.snoozes.indexed && !self.uses_visible_index()
     }
 
     // ---- listing window -------------------------------------------------
@@ -162,7 +170,54 @@ impl State {
         db.list_threads_by_ids(MailboxView::Inbox.scope(), &ids)
     }
 
+    // Use the label index to skip hidden IDs. Only fetch summaries for
+    // the requested visible page, even across a long run of deferred rows.
+    fn dense_page(&self, start: usize, limit: u32) -> mail_core::Result<Vec<ThreadSummary>> {
+        let Some(db) = &self.db else {
+            return Ok(vec![]);
+        };
+        let hidden = &self.snoozes.hidden;
+        let scope = self.mailbox.scope();
+        let total = self.total + hidden.len();
+        let Some(first) = db.thread_cursor_at_in(scope, start as u64, total as u64)? else {
+            return Ok(vec![]);
+        };
+        let mut skip = hidden.partition_point(|c| cursor_key(c) > cursor_key(&first));
+        let mut next = first.thread_id;
+        let mut ids = Vec::with_capacity(limit as usize);
+        // Read a bounded number of IDs per query. thread_ids_from includes
+        // its starting key, so carry the extra key over to the next batch.
+        let chunk = limit.max(PAGE);
+        while ids.len() < limit as usize {
+            let mut batch = db.thread_ids_from(scope, &next, chunk + 1)?;
+            let more = if batch.len() > chunk as usize {
+                batch.pop()
+            } else {
+                None
+            };
+            for id in batch {
+                if !self.in_snooze_scope(&id) {
+                    continue;
+                }
+                if skip > 0 {
+                    skip -= 1;
+                } else {
+                    ids.push(id);
+                    if ids.len() == limit as usize {
+                        break;
+                    }
+                }
+            }
+            let Some(cursor) = more else { break };
+            next = cursor;
+        }
+        db.list_threads_by_ids(scope, &ids)
+    }
+
     fn inbox_page(&self, start: usize, limit: u32) -> mail_core::Result<Vec<ThreadSummary>> {
+        if self.dense_inbox() {
+            return self.dense_page(start, limit);
+        }
         let Some(db) = &self.db else {
             return Ok(vec![]);
         };
@@ -207,7 +262,7 @@ impl State {
         if self.db.is_none() {
             return;
         }
-        let rows = if self.uses_mailbox_index() {
+        let rows = if self.uses_visible_index() {
             let ids = self
                 .mailbox_index
                 .iter()
@@ -230,12 +285,22 @@ impl State {
         }
     }
 
-    /// A page of PAGE rows around `center` becomes the window (a jump).
+    // A keyboard jump can reveal its target at either end of the viewport.
+    // Leave room for partial rows and a few steps before paging again.
+    fn page_len(&self) -> usize {
+        if self.visible_rows.is_empty() || !self.uses_inbox_slots() {
+            return PAGE as usize;
+        }
+        let visible = self.visible_rows.len().min(PAGE as usize);
+        (2 * (visible + 4)).clamp(24, PAGE as usize)
+    }
+
     fn replace_window(&mut self, center: usize) {
+        let page = self.page_len();
         let start = center
-            .saturating_sub(PAGE as usize / 2)
-            .min(self.total.saturating_sub(PAGE as usize));
-        self.load_window(start, PAGE);
+            .saturating_sub(page / 2)
+            .min(self.total.saturating_sub(page));
+        self.load_window(start, page as u32);
     }
 
     fn extend_down(&mut self) -> bool {
@@ -243,20 +308,23 @@ impl State {
         if self.win.end() >= self.total {
             return false;
         }
-        let page = if self.uses_mailbox_index() {
+        let limit = self.page_len();
+        let page = if self.uses_visible_index() {
             let ids = self
                 .mailbox_index
                 .iter()
                 .skip(self.win.end())
-                .take(PAGE as usize)
+                .take(limit)
                 .map(|cursor| cursor.thread_id.clone())
                 .collect::<Vec<_>>();
             self.list_by_ids(self.mailbox.scope(), &ids)
+        } else if self.dense_inbox() {
+            self.dense_page(self.win.end(), limit as u32)
         } else {
             let after = self.win.rows.last().map(ThreadSummary::cursor);
             db.list_threads(
                 self.mailbox.scope(),
-                PAGE + self.snoozes.deadlines.len() as u32,
+                limit as u32 + self.snoozes.deadlines.len() as u32,
                 after.as_ref(),
             )
         };
@@ -267,7 +335,7 @@ impl State {
         let fresh: Vec<_> = page
             .into_iter()
             .filter(|t| !have.contains(t.id.as_str()) && self.in_snooze_scope(&t.id))
-            .take(PAGE as usize)
+            .take(limit)
             .collect();
         let grew = !fresh.is_empty();
         self.win.rows.extend(fresh);
@@ -289,17 +357,21 @@ impl State {
         if self.win.base == 0 {
             return false;
         }
-        let page = if self.uses_mailbox_index() {
-            let start = self.win.base.saturating_sub(PAGE as usize);
+        let limit = self.page_len();
+        let page = if self.uses_visible_index() {
+            let start = self.win.base.saturating_sub(limit);
             let ids = self.mailbox_index[start..self.win.base]
                 .iter()
                 .map(|cursor| cursor.thread_id.clone())
                 .collect::<Vec<_>>();
             self.list_by_ids(self.mailbox.scope(), &ids)
+        } else if self.dense_inbox() {
+            let len = limit.min(self.win.base);
+            self.dense_page(self.win.base - len, len as u32)
         } else {
             db.list_threads_before(
                 self.mailbox.scope(),
-                PAGE + self.snoozes.deadlines.len() as u32,
+                limit as u32 + self.snoozes.deadlines.len() as u32,
                 &first.cursor(),
             )
         };
@@ -312,7 +384,7 @@ impl State {
             .filter(|t| !have.contains(t.id.as_str()) && self.in_snooze_scope(&t.id))
             .collect();
         // Keep the nearest visible page above the first cursor.
-        fresh.drain(..fresh.len().saturating_sub(PAGE as usize));
+        fresh.drain(..fresh.len().saturating_sub(limit));
         if fresh.is_empty() {
             return false;
         }
@@ -333,7 +405,7 @@ impl State {
             self.replace_window(i);
             return;
         }
-        let span = 2 * PAGE as usize;
+        let span = 2 * self.page_len();
         if i >= self.win.base && i < self.win.end() {
             return;
         }
@@ -358,7 +430,7 @@ impl State {
             .list_by_ids(self.mailbox.scope(), &[id.to_string()])
             .ok()?
             .pop()?;
-        if self.uses_mailbox_index() {
+        if self.uses_visible_index() {
             let rank = self
                 .mailbox_index
                 .partition_point(|cursor| cursor_key(cursor) > key_of(&t));
@@ -373,6 +445,13 @@ impl State {
             .as_ref()?
             .thread_rank(self.mailbox.scope(), &t.cursor())
             .ok()? as usize;
+        if self.dense_inbox() {
+            let above = self
+                .snoozes
+                .hidden
+                .partition_point(|c| cursor_key(c) > key_of(&t));
+            return Some(rank.saturating_sub(above));
+        }
         let skip = self
             .hidden_inbox_rows()
             .ok()?
@@ -519,11 +598,17 @@ impl State {
             return true;
         }
         let mut changed = false;
-        let half = PAGE as usize / 2;
-        if range.end + half >= e && e < self.total {
+        // A half-page threshold after a centered jump would fetch both
+        // adjacent pages immediately, even when the viewport is covered.
+        let margin = if self.uses_inbox_slots() {
+            2
+        } else {
+            PAGE as usize / 2
+        };
+        if range.end + margin >= e && e < self.total {
             changed |= self.extend_down();
         }
-        if range.start < b + half && b > 0 {
+        if range.start < b + margin && b > 0 {
             changed |= self.extend_up();
         }
         changed
@@ -583,21 +668,30 @@ impl State {
         }
     }
 
+    pub(crate) fn snapshot_deadlines(&self) -> Option<Vec<String>> {
+        (self.dense_inbox() || self.mailbox == MailboxView::Snoozed)
+            .then(|| self.snoozes.deadlines.keys().cloned().collect())
+    }
+
     pub(crate) fn start_mailbox_load(&self) -> bool {
         let (Some(path), Some(handle)) = (&self.db_path, &self.unread_handle) else {
             return false;
         };
-        if self.unified.enabled {
+        let deadlines = if self.mailbox_index_pending {
+            self.snapshot_deadlines()
+        } else {
+            None
+        };
+        if self.unified.enabled || deadlines.is_some() {
             let sources = self
                 .listing_sources()
                 .filter_map(|(owner, _)| {
-                    self.mailbox_path(owner)
-                        .cloned()
-                        .zip(owner.map(str::to_owned))
+                    Some((self.mailbox_path(owner)?.clone(), owner.map(str::to_owned)))
                 })
                 .collect();
-            crate::boot::load_unified_in_background(
+            crate::boot::load_index_in_background(
                 sources,
+                deadlines,
                 handle.clone(),
                 self.mailbox.clone(),
                 self.unread_epoch,
@@ -605,7 +699,7 @@ impl State {
             return true;
         }
         crate::boot::load_mailbox_in_background(
-            self.uses_mailbox_index(),
+            self.uses_visible_index(),
             path.clone(),
             handle.clone(),
             self.mailbox.clone(),
@@ -618,6 +712,26 @@ impl State {
         self.mailbox_index_pending = false;
         self.unread_failed = false;
         let mut snapshot = snapshot;
+        if self.dense_inbox() {
+            // A wake or sync may have happened while the worker was reading.
+            self.snoozes.hidden = snapshot.cursors;
+            self.snoozes
+                .hidden
+                .retain(|c| self.snoozes.deadlines.contains_key(&c.thread_id));
+            let touched = std::mem::take(&mut self.unread_touched);
+            let changed = touched.iter().map(String::as_str).collect();
+            if self.update_hidden(&changed).is_err() || !self.refresh_inbox_window() {
+                self.unread_load_failed();
+                return;
+            }
+            self.fix_selection(true);
+            self.prune_marks();
+            self.unread_stale = false;
+            if !self.start_mailbox_load() {
+                self.load_unread_sync();
+            }
+            return;
+        }
         if matches!(self.mailbox, MailboxView::Inbox | MailboxView::Snoozed) {
             snapshot
                 .cursors
@@ -679,6 +793,29 @@ impl State {
         self.dirty = true;
     }
 
+    fn update_hidden(&mut self, touched: &HashSet<&str>) -> mail_core::Result<()> {
+        let Some(db) = &self.db else { return Ok(()) };
+        let ids = touched
+            .iter()
+            .filter(|id| self.snoozes.deadlines.contains_key(**id))
+            .map(|&id| id.to_owned())
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let fresh = db.list_threads_by_ids(self.mailbox.scope(), &ids)?;
+        self.snoozes
+            .hidden
+            .retain(|c| !touched.contains(c.thread_id.as_str()));
+        self.snoozes
+            .hidden
+            .extend(fresh.iter().map(ThreadSummary::cursor));
+        self.snoozes
+            .hidden
+            .sort_unstable_by(|a, b| cursor_key(b).cmp(&cursor_key(a)));
+        Ok(())
+    }
+
     fn refresh_inbox_window(&mut self) -> bool {
         let Some(db) = &self.db else { return false };
         let anchor = self
@@ -688,6 +825,14 @@ impl State {
             .filter(|_| self.win.base > 0)
             .map(ThreadSummary::cursor);
         let limit = self.win.rows.len().clamp(PAGE as usize, WINDOW_LIMIT) as u32;
+        if self.dense_inbox() {
+            let Ok(raw) = db.count_threads(self.mailbox.scope()) else {
+                return false;
+            };
+            self.total = (raw as usize).saturating_sub(self.snoozes.hidden.len());
+            self.replace_window(self.sel_hint.min(self.total.saturating_sub(1)));
+            return true;
+        }
         let Ok(hidden) = self.hidden_inbox_rows() else {
             return false;
         };
@@ -728,7 +873,7 @@ impl State {
             return;
         };
         let index = self.win.base + pos;
-        if self.uses_mailbox_index() {
+        if self.uses_visible_index() {
             if self
                 .mailbox_index
                 .get(index)
@@ -738,6 +883,13 @@ impl State {
                 return;
             }
             self.mailbox_index.remove(index);
+        } else if self.dense_inbox() {
+            let cursor = self.win.rows[pos].cursor();
+            let at = self
+                .snoozes
+                .hidden
+                .partition_point(|c| cursor_key(c) > cursor_key(&cursor));
+            self.snoozes.hidden.insert(at, cursor);
         }
         self.win.rows.remove(pos);
         self.total = self.total.saturating_sub(1);
@@ -756,7 +908,6 @@ impl State {
 
     /// Update hinted unread and marked IDs and reconcile the listing window.
     pub fn patch_rows(&mut self, ids: &[String]) -> bool {
-        let Some(db) = &self.db else { return false };
         if self.unread_ids.is_none() {
             self.unread_touched.extend(ids.iter().cloned());
         }
@@ -764,6 +915,10 @@ impl State {
             return false;
         }
         let touched: HashSet<_> = ids.iter().map(String::as_str).collect();
+        if self.dense_inbox() && self.update_hidden(&touched).is_err() {
+            return false;
+        }
+        let Some(db) = &self.db else { return false };
         let ids: Vec<_> = touched.iter().map(|id| (*id).to_owned()).collect();
         let Ok(fresh) = self.list_by_ids(self.mailbox.scope(), &ids) else {
             return false;
@@ -790,7 +945,7 @@ impl State {
         self.marked
             .retain(|id| !touched.contains(id.as_str()) || members.contains(id.as_str()));
         changed |= self.marked.len() != old_mark_count;
-        if self.uses_mailbox_index() {
+        if self.uses_visible_index() {
             if fresh.is_empty()
                 && !self
                     .mailbox_index
@@ -855,11 +1010,27 @@ impl State {
                 changed = true;
             }
         }
-        let Ok(hidden) = self.hidden_inbox_rows() else {
-            return false;
+        let (hidden, above) = if self.dense_inbox() {
+            let hidden = &self.snoozes.hidden;
+            (
+                hidden.len(),
+                self.win.rows.first().map_or(0, |row| {
+                    hidden.partition_point(|c| cursor_key(c) > key_of(row))
+                }),
+            )
+        } else {
+            let Ok(hidden) = self.hidden_inbox_rows() else {
+                return false;
+            };
+            (
+                hidden.len(),
+                self.win.rows.first().map_or(0, |row| {
+                    hidden.iter().filter(|r| key_of(r) > key_of(row)).count()
+                }),
+            )
         };
         if let Ok(raw) = db.count_threads(self.mailbox.scope())
-            && let total = (raw as usize).saturating_sub(hidden.len())
+            && let total = (raw as usize).saturating_sub(hidden)
             && total != self.total
         {
             self.total = total;
@@ -869,8 +1040,7 @@ impl State {
         if self.win.base > 0
             && let Some(first) = self.win.rows.first()
             && let Ok(raw) = db.thread_rank(self.mailbox.scope(), &first.cursor())
-            && let rank = (raw as usize)
-                .saturating_sub(hidden.iter().filter(|r| key_of(r) > key_of(first)).count())
+            && let rank = (raw as usize).saturating_sub(above)
             && rank != self.win.base
         {
             self.win.base = rank;
@@ -1325,7 +1495,7 @@ impl State {
                 .map(|hit| hit.thread.id.clone())
                 .collect();
         }
-        if self.uses_mailbox_index() {
+        if self.uses_visible_index() {
             return self
                 .index_of(selected)
                 .into_iter()
@@ -1370,7 +1540,7 @@ impl State {
                     .collect()
             });
         }
-        if self.uses_mailbox_index() {
+        if self.uses_visible_index() {
             return self.visual_bounds().map_or_else(Vec::new, |(start, end)| {
                 self.mailbox_index[start..=end]
                     .iter()

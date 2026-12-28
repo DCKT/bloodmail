@@ -154,26 +154,51 @@ impl State {
     }
 
     pub(crate) fn unified_index(&self) -> mail_core::Result<Vec<(Cursor, bool)>> {
-        let mut rows = Vec::new();
-        let scope = self.mailbox.scope();
-        for (owner, store) in self.listing_sources() {
-            rows.extend(
-                store
-                    .mailbox_index(scope)?
-                    .into_iter()
-                    .map(|(mut cursor, unread)| {
-                        tag(owner, &mut cursor.thread_id);
-                        (cursor, unread)
-                    }),
-            );
-        }
-        rows.sort_by(|(a, _), (b, _)| {
-            b.last_date
-                .cmp(&a.last_date)
-                .then_with(|| b.thread_id.cmp(&a.thread_id))
-        });
-        Ok(rows)
+        let deadlines = self.snapshot_deadlines();
+        read_index(
+            self.listing_sources(),
+            self.mailbox.scope(),
+            deadlines.as_deref(),
+        )
     }
+}
+
+/// A dense single Inbox needs its exclusions and Snoozed needs its members.
+/// Both are restricted to current Inbox rows named in the sidecar.
+pub(crate) fn read_index<'a>(
+    sources: impl IntoIterator<Item = (Option<&'a str>, &'a Store)>,
+    scope: ThreadScope<'_>,
+    deadlines: Option<&[String]>,
+) -> mail_core::Result<Vec<(Cursor, bool)>> {
+    let mut rows = Vec::new();
+    for (owner, store) in sources {
+        let local = if let Some(ids) = deadlines {
+            let ids = ids
+                .iter()
+                .filter_map(|id| {
+                    let (who, raw) = split(id);
+                    (who == owner).then(|| raw.to_owned())
+                })
+                .collect::<Vec<_>>();
+            store
+                .list_threads_by_ids(scope, &ids)?
+                .into_iter()
+                .map(|r| (r.cursor(), r.unread()))
+                .collect()
+        } else {
+            store.mailbox_index(scope)?
+        };
+        rows.extend(local.into_iter().map(|(mut cursor, unread)| {
+            tag(owner, &mut cursor.thread_id);
+            (cursor, unread)
+        }));
+    }
+    rows.sort_by(|(a, _), (b, _)| {
+        b.last_date
+            .cmp(&a.last_date)
+            .then_with(|| b.thread_id.cmp(&a.thread_id))
+    });
+    Ok(rows)
 }
 
 pub(crate) fn operation_thread(op: &mut Op) -> &mut String {

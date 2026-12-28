@@ -102,6 +102,8 @@ pub(crate) struct Snoozes {
     pub next: Option<i64>,
     // Once a filtered index has been installed keep using it through the last wake.
     pub indexed: bool,
+    // Single-account Inbox stores only the hidden, still-in-Inbox cursors.
+    pub hidden: Vec<mail_core::store::Cursor>,
     pub dialog: Option<Dialog>,
 }
 
@@ -208,6 +210,9 @@ impl State {
             }
         });
         self.snoozes.schedule();
+        self.snoozes
+            .hidden
+            .retain(|c| self.snoozes.deadlines.contains_key(&c.thread_id));
         if matches!(self.mailbox, MailboxView::Inbox | MailboxView::Snoozed) {
             self.patch_rows(&ids);
             self.rows_rev += 1;
@@ -653,6 +658,133 @@ mod tests {
                     .len()
             )
         );
+    }
+
+    #[test]
+    fn dense_inbox_pages_across_hidden_runs_and_returns_early_after_restart() {
+        let (_d, mut s) = mailbox_with_rows(1000);
+        let all =
+            s.db.as_ref()
+                .unwrap()
+                .list_threads(MailboxView::Inbox.scope(), 1000, None)
+                .unwrap();
+        let deadline = now_ms() + 600_000;
+        let hidden = (0..180)
+            .chain(300..450)
+            .chain(953..1000)
+            .map(|i| (all[i].id.clone(), deadline))
+            .collect::<Deadlines>();
+        fs::write(
+            path(s.db_path.as_ref().unwrap()),
+            serde_json::json!({"owner":"me@example.com", "threads":hidden}).to_string(),
+        )
+        .unwrap();
+        s.reset_mailbox_scope(MailboxView::Inbox);
+        s.on_visible(0..10);
+        let visible = all
+            .iter()
+            .filter(|row| !hidden.contains_key(&row.id))
+            .collect::<Vec<_>>();
+        assert_eq!(s.total, visible.len());
+        assert_eq!(s.snoozes.hidden.len(), 377);
+        assert!(s.mailbox_index.is_empty());
+        assert_eq!(
+            s.unread_count(),
+            Some(visible.iter().filter(|r| r.unread()).count())
+        );
+        for i in [622, 0, 110, 119, 120, 310, 350, 301, 55, 622] {
+            s.ensure_loaded(i);
+            assert_eq!(s.win.get(i).unwrap().id, visible[i].id);
+            for (p, row) in s.win.rows.iter().enumerate() {
+                assert_eq!(row.id, visible[s.win.base + p].id);
+            }
+            assert_eq!(s.index_of(&visible[420].id), Some(420));
+        }
+        s.show_mailbox(MailboxView::Snoozed);
+        assert_eq!(s.total, 377);
+        assert_eq!(s.listing_selected(), Some(all[0].id.as_str()));
+        s.toggle_snooze();
+        assert_eq!(s.total, 376);
+        s.reset_mailbox_scope(MailboxView::Inbox);
+        assert_eq!(s.total, 624);
+        assert_eq!(s.listing_selected(), Some(all[0].id.as_str()));
+        s.wake_snoozes(deadline);
+        assert_eq!(s.total, 1000);
+        assert_eq!(
+            s.unread_count(),
+            Some(all.iter().filter(|r| r.unread()).count())
+        );
+    }
+
+    #[test]
+    fn dense_snapshot_reconciles_archives_deletion_and_hidden_reordering() {
+        let (_d, mut s) = mailbox_with_rows(450);
+        let deadline = now_ms() + 600_000;
+        s.snoozes.indexed = true;
+        s.snoozes.deadlines = (0..150).map(|i| (format!("t{i:05}"), deadline)).collect();
+        s.snoozes.schedule();
+        let snapshot = s.unified_index().unwrap();
+        assert_eq!(snapshot.len(), 150);
+        s.mailbox_index_pending = true;
+        s.unread_ids = None;
+        let mut writer = Store::open(s.db_path.as_ref().unwrap()).unwrap();
+        writer.delete_thread("t00000").unwrap();
+        for msg in writer.thread_outline("t00001").unwrap() {
+            writer
+                .apply_label_change(&msg.id, &[], &["INBOX".to_string()])
+                .unwrap();
+        }
+        s.patch_rows(&["t00000".into(), "t00001".into()]);
+        s.install_mailbox_index(snapshot.into());
+        assert_eq!(s.snoozes.hidden.len(), 148);
+        assert_eq!(s.total, 300);
+        let id = "t00002";
+        let moved = mail_core::store::NewMessage {
+            id: "new-message".into(),
+            thread_id: id.into(),
+            internal_date: now_ms() + 1_000_000,
+            snippet: String::new(),
+            subject: String::new(),
+            from: String::new(),
+            to: String::new(),
+            cc: String::new(),
+            date_header: String::new(),
+            labels: vec!["INBOX".into(), "UNREAD".into()],
+        };
+        writer.upsert_thread(id, None, &[moved]).unwrap();
+        s.patch_rows(&[id.into()]);
+        assert_eq!(s.snoozes.hidden[0].thread_id, id);
+        assert_eq!(s.total, 300);
+        assert_eq!(s.index_of(id), None);
+        s.wake_snoozes(deadline);
+        assert_eq!(s.total, 448);
+        assert_eq!(s.index_of(id), Some(0));
+        assert_eq!(s.index_of("t00000"), None);
+        assert_eq!(s.index_of("t00001"), None);
+    }
+
+    #[test]
+    fn unified_snoozed_filters_deadlines_by_owner_before_lookup() {
+        let (_d, s) = mailbox();
+        let store = s.db.as_ref().unwrap();
+        let a = "a@example.com";
+        let b = "b@example.com";
+        let ids = [
+            unified::qualified(a, "t00000"),
+            unified::qualified(b, "t00000"),
+            unified::qualified(a, "t00001"),
+            unified::qualified(b, "missing"),
+        ];
+        let rows = unified::read_index(
+            [(Some(a), store), (Some(b), store)],
+            MailboxView::Snoozed.scope(),
+            Some(&ids),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 3);
+        for id in &ids[..3] {
+            assert!(rows.iter().any(|(cursor, _)| cursor.thread_id == *id));
+        }
     }
 
     #[test]

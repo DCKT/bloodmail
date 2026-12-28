@@ -4,9 +4,21 @@ The rune-mail desktop app: a keyboard-first Gmail client on Rune. `State` and th
 Rust (no Rune, no WebKit types) and are tested without a window; Rune glue and the hosted web views
 sit around them.
 
+## Inbox and reader
+
+The mailbox fills the window. Wide layouts put the sender, subject, preview and date
+on one line. The Inbox groups conversations under Today, This week, Last week and
+dated weeks. Weeks start on Monday in the local time zone. Keyboard movement and counts
+follow conversations across headings. Sender avatars use the sender name or address
+to draw a colored monogram locally. Toggle them under Settings → Appearance.
+
+Click a conversation or press Enter to open the full-width reader. Use Back or the
+preset’s back binding to return with the current conversation selected. J/K in the Vim
+preset still step through conversations in the reader.
+
 ## macOS window controls
 
-The mailbox, search and drafts headers share a 56-point row with the native
+The mailbox, search, reader and drafts headers share a 56-point row with the native
 close, minimize and zoom buttons. Rune supplies the button inset and the space
 needed when the fullscreen toolbar appears. On narrow windows the sliders icon
 opens Settings (`⌘,`).
@@ -136,7 +148,10 @@ local listener, prints PASS/FAIL per check and exits non-zero on a failure. `--p
   the restored draft stays available in Drafts. Permanent sending failures follow the same route.
 - Uncertain send and create results are held. Drafts offers explicit recovery or local dismissal
   after asking the user to check Gmail. Held snapshots stay outside the editor's autosave and
-  the send countdown. The Mail Core README describes the recovery contract.
+  the send countdown. For an uncertain send, use the displayed Message-ID to check
+  Gmail Sent. For an uncertain create, check Gmail Drafts. **Recover** keeps a local
+  editable copy without scheduling an upload. **Dismiss** removes the held local
+  copy only. Cancel leaves it untouched. The Mail Core README describes the recovery contract.
 - Offline compose, autosave, discard and recovery share a single SQLite writer. No network
   workers run offline, and send reports “sending unavailable offline.” Offline edits can sync
   when the account next comes online.
@@ -288,7 +303,7 @@ notifications = true
 - `theme` accepts `system`, `light` and `dark`. The app and HTML reader share the selected
   appearance.
 - `accent` accepts `indigo`, `jade`, `rose` and `ocean` for native controls and selection.
-- `initials` toggles colored sender monograms in mailbox and search lists.
+- `initials` toggles locally drawn sender avatars in mailbox and search lists.
 - `density` accepts `comfortable` (64-point rows) and `compact` (50-point rows with
   two lines). It applies to mailbox and search lists and their keyboard paging.
 - `notifications` defaults to `true`. A saved `false` keeps alerts off. Launch with `just run` or the packaged app for macOS permission. The first request prompts you. If you previously denied permission, choose **On** under **Settings → Mail** to open macOS notification settings. When switching from Off, save first. Alerts show only the count of new unread Inbox messages while the app is inactive. Offline demos and standalone binaries skip notifications.
@@ -314,9 +329,21 @@ python3 crates/app/tools/measure.py "$CARGO_TARGET_DIR/release/rune-mail" "$TMPD
 RUNE_MAIL_PERF_DB="$TMPDIR/100k.db" cargo test --release -p app --test perf -- --ignored --nocapture
 ```
 
-The measurements report offscreen time to readable pixels, scripted frame CPU and process
-resident size separately from reducer time. Use the same fixture for comparisons. Windowless
-results leave physical input-to-display latency to a real-window measurement.
+The first launch and the next four launches are reported separately for each density.
+The script checks every visible row for a subject and an action at launch and after
+navigation. It times ordinary motion, then the first and repeated `G` and `20000j`.
+Pass `--compact-first` as the last argument to reverse the layout order. Use fresh copies
+of the same synthetic database for comparisons. The binary and database checks can warm
+the system cache. The script does not flush it.
+
+Headless time to readable pixels, frame CPU, resident size and reducer timings are
+separate measurements. Physical input-to-display latency needs a native window.
+The reducer benchmark also times cursor lookup and summary reads on disjoint pages
+of the 100,000-thread fixture.
+
+Once Rune reports the visible Inbox range, jumps request twice the visible row count
+plus eight rows, bounded to 24–100. The Inbox fetches more rows near either edge.
+Other mailbox views and the initial load retain the 100-row page size.
 
 ## Received attachments
 
@@ -409,11 +436,14 @@ thread stays archived when the deadline passes. All accounts uses the
 thread's owning mailbox. Wake times are fixed instants and survive restart.
 The app checks deadlines while running and when loading the mailbox.
 
-With up to 128 active deadlines, a single Inbox can page through SQLite
-and skip deferred threads without loading the entire mailbox. Only matching
-Inbox threads count toward the hidden total. Snoozed can look up those IDs
-directly. Larger sets use a background index, which the Inbox keeps until
-the next mailbox initialization. All accounts uses its merged index.
+With up to 128 active deadlines, a single Inbox skips deferred threads
+while reading each page. Above that threshold, a background worker looks
+up just the deferred IDs that still belong to Inbox. Their dates and IDs
+let the app adjust ranks and skip hidden rows while paging. The unread
+count loads separately, so the list can be used while counting continues.
+The Inbox keeps this paging strategy until the next mailbox initialization.
+All accounts keeps its merged Inbox index. Snoozed looks up the named
+threads in their owning mailboxes, using a worker for larger sets.
 
 A private `.snoozes.json` file beside each mailbox database holds the owner
 address, thread IDs and deadlines in plain text. The file stays with the

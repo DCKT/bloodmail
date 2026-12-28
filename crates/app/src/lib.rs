@@ -4,6 +4,7 @@
 pub mod account;
 mod account_catalog;
 mod attachments;
+mod avatar;
 pub mod boot;
 pub mod build;
 pub mod compose;
