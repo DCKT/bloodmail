@@ -2,7 +2,7 @@
 set -eu
 
 repo_dir=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." && pwd -P)
-exe="$repo_dir/target/blood/rune-mail"
+exe="$repo_dir/target/blood/bloodmail"
 work=$(mktemp -d /tmp/rune-mail-blood-demo.XXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 130' INT

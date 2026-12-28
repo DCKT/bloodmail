@@ -23,7 +23,7 @@ Tests:
 
 Rules
 - Edit only crates/app and crates/mail-core (spam op only, additive). Do not edit crates/html, crates/keymap (presets already have the bindings; if one is missing, say so in the handoff), crates/spike-html, docs/, root files.
-- Build and test ONLY with `CARGO_TARGET_DIR=/Users/thomasdeconinck/Projects/perso/rune-mail/target/oc` (absolute path; run cargo from the project root). Never build into the default ./target: the user may be running ./target/release/rune-mail right now.
+- Build and test ONLY with `CARGO_TARGET_DIR="$PWD/target/oc"` (absolute path; run cargo from the project root). Never build into the default ./target: the user may be running ./target/release/rune-mail right now.
 - NEVER touch the user's real data: never open ~/Library/Application Support/rune-mail, no Keychain, no real network. Run the app only headless (Rune's `--script`/`--tree`/`--snap` CLI, see crates/app/README.md) with `RUNE_MAIL_DB` pointing at a fixture you generate under the scratch folder (make-fixture, debug build or `--features tooling`), `RUNE_MAIL_OFFLINE=1` and a scratch `RUNE_MAIL_KEYS` file. Never launch the interactive window, never open a visible window, never activate the app, never touch the general pasteboard.
 - No git commands that change anything. No cargo install, no global config changes.
 - Temp files only under target/tmp/m2b/. Kill anything you start by PID; nothing left running at the end.
@@ -31,7 +31,7 @@ Rules
 
 Done when
 - Everything above is implemented and tested.
-- `cargo fmt --all`, `CARGO_TARGET_DIR=/Users/thomasdeconinck/Projects/perso/rune-mail/target/oc cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_TARGET_DIR=/Users/thomasdeconinck/Projects/perso/rune-mail/target/oc cargo test -p app` and `... cargo test -p mail-core` are all green (the app test suite includes the windowless WebKit self-test; it needs no window).
+- `cargo fmt --all`, `CARGO_TARGET_DIR="$PWD/target/oc" cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_TARGET_DIR="$PWD/target/oc" cargo test -p app` and `... cargo test -p mail-core` are all green (the app test suite includes the windowless WebKit self-test; it needs no window).
 - crates/app/README.md documents the actions, visual mode, toast/undo, label picker.
 
 Handoff: write a concise report to docs/agents/handoffs/m2b.md: what you built per item, files changed, the test list and counts, the exact commands and results, deviations and risks. Then print "M2B DONE" as your last line.

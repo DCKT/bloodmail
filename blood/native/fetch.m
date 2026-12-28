@@ -13,7 +13,7 @@ static void start_fetches(void) {
         NSString *selfPath = NSProcessInfo.processInfo.arguments.firstObject;
         NSURL *bin = [NSURL fileURLWithPath:selfPath.stringByResolvingSymlinksInPath];
         NSTask *task = [NSTask new];
-        task.executableURL = [bin.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"rmail"];
+        task.executableURL = [bin.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"bloodmail-cli"];
         task.arguments = @[@"fetch-body", key[1]];
         NSMutableDictionary *environment = NSProcessInfo.processInfo.environment.mutableCopy;
         environment[@"RUNE_MAIL_DB"] = key[0];

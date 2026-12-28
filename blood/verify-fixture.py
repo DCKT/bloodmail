@@ -71,7 +71,7 @@ assert "A sample message for Fixture thread 510." in last["document"]
 
 reader = exercise("reader", [key("l")])
 assert reader["pane"] == "reader"
-assert "Testing the Blood mailbox." in reader["document"]
+assert "Testing the Bloodmail demo." in reader["document"]
 assert "shadowrootmode" in reader["document"]
 assert "Content-Security-Policy" in reader["document"]
 assert "<script" not in reader["document"]
@@ -206,8 +206,8 @@ assert reopened["form"]["body"] == body
 
 reply = exercise("reply-from-list", [action("reply")])
 assert reply["pane"] == "composer"
-assert reply["form"]["subject"] == "Re: Welcome to rune-mail"
-assert "Testing the Blood mailbox." in reply["form"]["body"]
+assert reply["form"]["subject"] == "Re: Welcome to Bloodmail"
+assert "Testing the Bloodmail demo." in reply["form"]["body"]
 
 hold = exercise("send-and-undo", [action("go_drafts"), key("l"), key("<D-CR>"), action("undo")], writes=True)
 assert hold["pane"] == "composer"
@@ -274,7 +274,7 @@ assert linked["form"]["to"] == "a+tag@example.invalid"
 assert linked["form"]["subject"] == "Review"
 assert linked["form"]["body"] == "Note\n\n-- \n" + signature
 signed_reply = exercise("signature-reply", [action("reply")])
-assert signed_reply["form"]["body"].index(signature) < signed_reply["form"]["body"].index("Testing the Blood mailbox.")
+assert signed_reply["form"]["body"].index(signature) < signed_reply["form"]["body"].index("Testing the Bloodmail demo.")
 assert exercise("signature-existing", [action("go_drafts"), key("l")])["form"]["body"] == body
 exercise("signature-clear", [
     action("settings"), action("settings/focus/8"), action("settings/clear"), action("settings/save"),

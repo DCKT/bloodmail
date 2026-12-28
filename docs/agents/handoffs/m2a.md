@@ -131,7 +131,7 @@ Counts (same numbers on 3 consecutive full runs):
 ## Exact commands run (from the project root) and results
 
 ```
-CARGO_TARGET_DIR=/Users/thomasdeconinck/Projects/perso/rune-mail/target/mail-core cargo check -p mail-core --all-targets   # clean
+CARGO_TARGET_DIR="$PWD/target/mail-core" cargo check -p mail-core --all-targets   # clean
 cargo fmt -p mail-core                                       # applied
 cargo fmt -p mail-core -- --check                            # clean
 CARGO_TARGET_DIR=... cargo clippy -p mail-core --all-targets -- -D warnings   # 0 warnings/errors
@@ -167,7 +167,7 @@ CARGO_TARGET_DIR=... cargo check -p app                     # read-only diagnost
 read-only diagnostic was run to confirm the exact state of affairs:
 
 ```
-CARGO_TARGET_DIR=/Users/thomasdeconinck/Projects/perso/rune-mail/target/mail-core cargo check -p app
+CARGO_TARGET_DIR="$PWD/target/mail-core" cargo check -p app
 # Finished `dev` profile … in 37.13s  (clean)
 ```
 

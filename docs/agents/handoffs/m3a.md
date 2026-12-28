@@ -26,7 +26,7 @@ Run from the workspace root with these exports. Tests used local listeners and t
 ```sh
 export TMPDIR=target/tmp/m3a
 export CARGO_NET_OFFLINE=true
-export CARGO_TARGET_DIR=/Users/thomasdeconinck/Projects/perso/rune-mail/target/cx
+export CARGO_TARGET_DIR="$PWD/target/cx"
 cargo fmt -p mail-core
 cargo clippy -p mail-core --all-targets -- -D warnings
 cargo clippy -p mail-core --lib --bins --test drafts --test core --test sync --test review_actor --test review_store -- -D warnings

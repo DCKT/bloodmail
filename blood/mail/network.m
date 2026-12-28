@@ -240,8 +240,8 @@ static NSString *rmail_callback_code(const char *head, size_t length, NSString *
 }
 
 static void rmail_callback_reply(int fd, bool accepted) {
-    const char *html = accepted ? "<!doctype html><title>rune-mail</title><p>You can close this tab and return to rune-mail.</p>"
-                                : "<!doctype html><title>rune-mail</title><p>Authorization did not complete.</p>";
+    const char *html = accepted ? "<!doctype html><title>Bloodmail</title><p>You can close this tab and return to Bloodmail.</p>"
+                                : "<!doctype html><title>Bloodmail</title><p>Authorization did not complete.</p>";
     char buffer[512];
     int length = snprintf(buffer, sizeof(buffer),
         "HTTP/1.1 %s\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %zu\r\n"

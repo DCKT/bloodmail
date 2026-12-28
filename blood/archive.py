@@ -1,4 +1,4 @@
-"""Publish a verified, local Blood bundle and its checksum as one directory."""
+"""Publish a verified, local Bloodmail bundle and its checksum as one directory."""
 
 import ctypes
 import os
@@ -23,7 +23,9 @@ def verify(app, version, build):
     info = plistlib.loads((contents / "Info.plist").read_bytes())
     expected = {
         "CFBundleIdentifier": "dev.runemail.blood",
-        "CFBundleExecutable": "rune-mail",
+        "CFBundleDisplayName": "Bloodmail",
+        "CFBundleName": "Bloodmail",
+        "CFBundleExecutable": "bloodmail",
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": version,
         "CFBundleVersion": build,
@@ -33,7 +35,7 @@ def verify(app, version, build):
     for key, value in expected.items():
         require(info.get(key) == value, f"Unexpected {key}")
     require("CFBundleURLTypes" not in info, "Unexpected demo URL registration")
-    for name in ("rune-mail", "rmail"):
+    for name in ("bloodmail", "bloodmail-cli"):
         exe = contents / "MacOS" / name
         require(os.access(exe, os.X_OK), f"Missing executable permission for {name}")
         require(output("/usr/bin/lipo", "-archs", exe).strip() == "arm64", "Unexpected architecture")
@@ -44,10 +46,14 @@ def verify(app, version, build):
     dimensions = output("/usr/bin/sips", "-g", "pixelHeight", "-g", "pixelWidth", icon)
     require("pixelHeight: 1024" in dimensions and "pixelWidth: 1024" in dimensions, "Invalid icon")
     require((contents / "Resources" / "fixture.db").is_file(), "Missing bundled mailbox")
+    license_path = contents / "Resources" / "LICENSE"
+    source_license = Path(__file__).resolve().parents[1] / "LICENSE"
+    require(license_path.is_file() and license_path.read_bytes() == source_license.read_bytes(),
+            "Missing or unexpected bundled license")
     output("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
     details = output("/usr/bin/codesign", "-dv", app).splitlines()
     require("Signature=adhoc" in details and "Identifier=dev.runemail.blood" in details,
-            "Expected the local Blood signature")
+            "Expected the local Bloodmail signature")
 
 
 def archive(app, destination, build):
@@ -55,7 +61,7 @@ def archive(app, destination, build):
     match = re.search(r'^\s*version: "([0-9]+\.[0-9]+\.[0-9]+)"', manifest.read_text(), re.M)
     require(match and re.fullmatch(r"[1-9][0-9]*", build), "Invalid version or build number")
     version = match[1]
-    name = f"rune-mail-blood-{version}-{build}-arm64"
+    name = f"bloodmail-{version}-{build}-arm64"
     final = destination / name
     require(not final.exists() and not final.is_symlink(), "Archive already exists")
     stage = app.parent

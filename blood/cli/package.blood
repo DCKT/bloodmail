@@ -1,6 +1,6 @@
 Package {
-    name: "rmail"
+    name: "bloodmail_cli"
     version: "0.1.0"
-    entry: "rmail.main"
+    entry: "bloodmail_cli.main"
     deps: [Dep { name: "mail", source: .Path { path: "../mail" }, allow_ffi: true }]
 }

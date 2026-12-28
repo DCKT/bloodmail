@@ -1,4 +1,4 @@
-namespace rmail
+namespace bloodmail_cli
 
 
 priv fn print_line(value: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -70,7 +70,7 @@ priv fn run(args: [str]) needs { std.sys.Host, mail.Sqlite, mail.Network, mail.L
         }
         let local_parent: Option<str> = try std.path.parent(path)
         if local_parent is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
-        print_line("Opening the browser to authorize rune-mail...")?
+        print_line("Opening the browser to authorize Bloodmail...")?
         let email = mail.login(path)?
         print_line("Logged in as $email. Refresh token saved in the Keychain.")?
         return
@@ -134,14 +134,14 @@ pub fn main() -> u8 {
     provide { std.sys.Host, mail.Sqlite, mail.Network, mail.LoginPlatform } {
         let args = std.os.args()
         if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
-            print_line("Usage: rmail <login|logout|sync|inbox|thread|search>") catch { std.sys.IoError { .. } => return 1 }
+            print_line("Usage: bloodmail-cli <login|logout|sync|inbox|thread|search>") catch { std.sys.IoError { .. } => return 1 }
             return if args.is_empty() { 2 } else { 0 }
         }
         run(args) catch {
             mail.Error.InvalidData => { std.sys.Stdio.eprintln("error: invalid input or unreadable mail data"); return 2 }
             mail.NetworkError.Offline => { std.sys.Stdio.eprintln("error: offline mode"); return 1 }
-            mail.NetworkError.Keychain => { std.sys.Stdio.eprintln("error: refresh token unavailable; run rmail login"); return 1 }
-            mail.NetworkError.MissingAccount => { std.sys.Stdio.eprintln("error: not logged in; run rmail login"); return 1 }
+            mail.NetworkError.Keychain => { std.sys.Stdio.eprintln("error: refresh token unavailable; run bloodmail-cli login"); return 1 }
+            mail.NetworkError.MissingAccount => { std.sys.Stdio.eprintln("error: not logged in; run bloodmail-cli login"); return 1 }
             mail.NetworkError.AccountMismatch => { std.sys.Stdio.eprintln("error: Gmail account does not match local cache"); return 1 }
             mail.NetworkError.MissingClientSecret => { std.sys.Stdio.eprintln("error: desktop client secret unavailable"); return 1 }
             mail.NetworkError.Status { code } => { std.sys.Stdio.eprintln("error: HTTP $code"); return 1 }

@@ -24,11 +24,11 @@ run: _prepare
 # Open a visible offline demo with synthetic mail (user only)
 demo: (_fixture "demo")
 
-# Build and open the Blood app with synthetic mail (user only)
+# Build and open Bloodmail with synthetic mail (user only)
 blood:
     mkdir -p "$TMPDIR"
     ./blood/build-app.sh
-    RUNE_MAIL_OFFLINE=1 "./target/blood/rune-mail Blood.app/Contents/MacOS/rune-mail"
+    RUNE_MAIL_OFFLINE=1 "./target/blood/Bloodmail.app/Contents/MacOS/bloodmail"
 
 # Verify the offline app in a windowless fixture
 smoke: (_fixture "smoke")

@@ -35,19 +35,19 @@ if [ "$verify" -eq 1 ]; then
     ./blood check
     ./blood lint
 fi
-./blood build rune_mail.native.main -o "$work/rune-mail"
-./blood build rmail.main -o "$work/rmail"
-bundle='rune-mail Blood.app'
-"$repo_dir/blood/package-app.sh" "$work/$bundle" "$work/rune-mail" "$work/rmail" "${archive:-1}"
+./blood build rune_mail.native.main -o "$work/bloodmail"
+./blood build bloodmail_cli.main -o "$work/bloodmail-cli"
+bundle='Bloodmail.app'
+"$repo_dir/blood/package-app.sh" "$work/$bundle" "$work/bloodmail" "$work/bloodmail-cli" "${archive:-1}"
 if [ "$verify" -eq 1 ]; then
-    "$repo_dir/blood/verify-app.sh" "$work/$bundle/Contents/MacOS/rune-mail"
+    "$repo_dir/blood/verify-app.sh" "$work/$bundle/Contents/MacOS/bloodmail"
 fi
 if [ -n "$archive" ]; then
     python3 -B "$repo_dir/blood/archive.py" "$work/$bundle" "$build_dir/archives" "$archive"
     exit 0
 fi
-mv "$work/rune-mail" "$build_dir/rune-mail"
-mv "$work/rmail" "$build_dir/rmail"
+mv "$work/bloodmail" "$build_dir/bloodmail"
+mv "$work/bloodmail-cli" "$build_dir/bloodmail-cli"
 python3 - "$work/$bundle" "$build_dir/$bundle" <<'PYTHON'
 import ctypes
 import os
@@ -62,6 +62,6 @@ if target.is_symlink() or (target.exists() and not (target / "Contents" / "Resou
     sys.exit("Refusing to replace an unmanaged bundle")
 flags = 0x2 if target.exists() else 0x4
 if rename(os.fsencode(source), os.fsencode(target), flags) != 0:
-    raise OSError(ctypes.get_errno(), "Could not publish the Blood bundle")
+    raise OSError(ctypes.get_errno(), "Could not publish Bloodmail.app")
 PYTHON
-printf 'Built %s/rune-mail, %s/rmail and %s/%s\n' "$build_dir" "$build_dir" "$build_dir" "$bundle"
+printf 'Built %s/bloodmail, %s/bloodmail-cli and %s/%s\n' "$build_dir" "$build_dir" "$build_dir" "$bundle"

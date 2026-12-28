@@ -1148,7 +1148,7 @@ priv fn run(db: mail.Database, mut options: Launch) -> u8
 }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Usage: rune-mail --live [--db PATH] | --fixture ABSOLUTE_TEMP_DB [--fixture-writes] [--tree NEW_TEMP_OUTPUT [--script TEMP_JSON]]")
+    std.sys.Stdio.eprintln("Usage: bloodmail --live [--db PATH] | --fixture ABSOLUTE_TEMP_DB [--fixture-writes] [--tree NEW_TEMP_OUTPUT [--script TEMP_JSON]]")
     2
 }
 

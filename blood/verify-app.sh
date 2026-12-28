@@ -2,8 +2,8 @@
 set -eu
 
 repo_dir=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." && pwd -P)
-exe=${1:-"$repo_dir/target/blood/rune-mail Blood.app/Contents/MacOS/rune-mail"}
-cli="$(dirname -- "$exe")/rmail"
+exe=${1:-"$repo_dir/target/blood/Bloodmail.app/Contents/MacOS/bloodmail"}
+cli="$(dirname -- "$exe")/bloodmail-cli"
 work=$(mktemp -d /tmp/rune-mail-blood-verify.XXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 130' INT
@@ -36,6 +36,7 @@ fi
 if [ -f "$(dirname -- "$exe")/../Resources/fixture.db" ]; then
     contents="$(dirname -- "$exe")/.."
     /usr/bin/codesign --verify --deep --strict "$contents/.."
+    cmp "$repo_dir/LICENSE" "$contents/Resources/LICENSE"
     python3 - "$contents/Info.plist" <<'PY'
 import plistlib
 import sys
@@ -43,7 +44,9 @@ import sys
 with open(sys.argv[1], "rb") as file:
     info = plistlib.load(file)
 assert info["CFBundleIdentifier"] == "dev.runemail.blood"
-assert info["CFBundleExecutable"] == "rune-mail"
+assert info["CFBundleDisplayName"] == "Bloodmail"
+assert info["CFBundleName"] == "Bloodmail"
+assert info["CFBundleExecutable"] == "bloodmail"
 assert "CFBundleURLTypes" not in info
 PY
     "$exe" --demo-tree "$work/demo.json"
@@ -60,7 +63,7 @@ with open(sys.argv[1], encoding="utf-8") as file:
 assert tree["pane"] == "mailbox"
 assert tree["title"] == "Inbox"
 assert len(tree["rows"]) == 511
-assert tree["rows"][0]["subject"] == "Welcome to rune-mail"
+assert tree["rows"][0]["subject"] == "Welcome to Bloodmail"
 assert tree["rows"][-1]["subject"] == "Fixture thread 510"
 assert tree["status"].startswith("1 unread")
 
@@ -68,8 +71,10 @@ cli = sys.argv[2]
 def run(*arguments):
     return subprocess.check_output([cli, *arguments], timeout=20, text=True)
 
+assert run("--help").startswith("Usage: bloodmail-cli ")
 assert len(run("inbox", "--limit", "3").splitlines()) == 3
-assert "Testing the Blood mailbox." in run("thread", "welcome")
+assert "Testing the Bloodmail demo." in run("thread", "welcome")
+assert "Welcome to Bloodmail" in run("search", "subject:Bloodmail")
 assert len(run("search", "subject:Welcome").splitlines()) == 2
 assert len(run("search", "--", "-is:starred").splitlines()) == 100
 print("Offline CLI inbox, thread and search passed.")

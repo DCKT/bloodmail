@@ -1,8 +1,8 @@
-# M1–M3 real-window check
+# M1–M3 real-window check for the Rust app
 
-What the windowless tests cannot prove. Run the app on your real inbox and note PASS / FAIL (and what you saw) for each line.
+This owner-run checklist covers the original Rust app. For Bloodmail, use the [Bloodmail guide](../blood/README.md) and see the [roadmap](ROADMAP.md#bloodmail-release-work) for the remaining live and native checks.
 
-Start: `cargo run -p app --release` from the project root (first release build takes a few minutes). Quit with `:q` or ⌘Q.
+Run the Rust app on your real inbox and mark each line pass or fail with a brief observation. From the repository root, open the packaged Rust app with `just run`. The first release build takes a few minutes. Quit with `:q` or ⌘Q.
 
 | # | Do | Expect |
 |---|---|---|

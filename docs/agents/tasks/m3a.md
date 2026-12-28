@@ -1,6 +1,6 @@
 # Task: rune-mail M3 slice A (mail-core: compose, drafts, send with undo)
 
-You are an implementer on rune-mail, a keyboard-first Gmail desktop client in Rust (macOS). Project root: /Users/thomasdeconinck/Projects/perso/rune-mail (Cargo workspace, members crates/*, toolchain 1.99.1 via rust-toolchain.toml, edition 2024).
+You are an implementer on rune-mail, a keyboard-first Gmail desktop client in Rust (macOS). Work from the repository root (Cargo workspace, members crates/*, toolchain 1.99.1 via rust-toolchain.toml, edition 2024).
 
 Read first, fully:
 - docs/M3.md: your task is slice "A. mail-core". Implement exactly that.
@@ -14,7 +14,7 @@ Coordination
 
 Rules
 - Edit only crates/mail-core (new modules and tests are welcome; additive changes to existing files; keep every existing public API working: crates/app depends on it). Cargo.lock may change if you add a crate (e.g. for MIME building, prefer small well-known crates, or write it by hand).
-- Build and test ONLY with `CARGO_TARGET_DIR=/Users/thomasdeconinck/Projects/perso/rune-mail/target/cx` (absolute path; run cargo from the project root). Never build into ./target or any other target directory. Disk space is limited (about 30 GB free): no other target directories.
+- Build and test ONLY with `CARGO_TARGET_DIR="$PWD/target/cx"` (absolute path; run cargo from the project root). Never build into ./target or any other target directory. Disk space is limited (about 30 GB free): no other target directories.
 - NEVER touch the user's real data: never open ~/Library/Application Support/rune-mail, no Keychain, no real network, never send real email, never run the `rmail` binary against a real account. Tests use temp dirs and the local fake Gmail server only.
 - No git commands that change anything (no commit, add, stash, checkout, reset). No global installs or config changes.
 - Temp files only under target/tmp/m3a/.
@@ -22,6 +22,6 @@ Rules
 
 Done when
 - Everything in docs/M3.md slice A is implemented with the tests it lists, passing against the fake Gmail server (extend the fake: drafts.create/update/delete/send/list, messages.send, history records for drafts, error injection, call recording).
-- `cargo fmt -p mail-core`, `CARGO_TARGET_DIR=/Users/thomasdeconinck/Projects/perso/rune-mail/target/cx cargo clippy -p mail-core --all-targets -- -D warnings`, and `CARGO_TARGET_DIR=/Users/thomasdeconinck/Projects/perso/rune-mail/target/cx cargo test -p mail-core` (3 consecutive runs) are green, and `CARGO_TARGET_DIR=/Users/thomasdeconinck/Projects/perso/rune-mail/target/cx cargo check -p app` still compiles (add a no-op match arm in crates/app/src/reduce.rs for new Event variants if needed; that is the only crates/app change allowed).
+- `cargo fmt -p mail-core`, `CARGO_TARGET_DIR="$PWD/target/cx" cargo clippy -p mail-core --all-targets -- -D warnings`, and `CARGO_TARGET_DIR="$PWD/target/cx" cargo test -p mail-core` (3 consecutive runs) are green, and `CARGO_TARGET_DIR="$PWD/target/cx" cargo check -p app` still compiles (add a no-op match arm in crates/app/src/reduce.rs for new Event variants if needed; that is the only crates/app change allowed).
 
 Handoff: write a concise report to docs/agents/handoffs/m3a.md: public API added, schema v4, how draft sync and the outbox work (states, retries, restart), the test list and counts, exact commands and results, files changed, README text to add, deviations and risks. Then print "M3A DONE" as your last line.

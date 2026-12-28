@@ -1,12 +1,12 @@
-# rune-mail: design
+# Rust and Rune reference design
 
-Fast, keyboard-first Gmail client. Native Rust UI with [Rune](https://github.com/anomalyco/rune).
+These notes describe the original Rust implementation in `crates/`. See the [Bloodmail build guide](../blood/README.md) and [port handoff](agents/handoffs/blood.md) for the Blood and AppKit app. The original performance budgets remain targets for Bloodmail.
 
 ## Decisions
 
 | Topic | Decision |
 |---|---|
-| UI | Rune (pre-release, pinned commit). No webview, no JS. |
+| UI | Rune (pre-release, pinned commit) with a hosted WKWebView for HTML messages |
 | Platform | macOS first |
 | Accounts | Multiple Gmail caches, unified by default |
 | Protocol | Gmail REST API (not IMAP) |
@@ -172,7 +172,7 @@ In the composer, `Tab` cycles To / Cc / Bcc / Subject / Body.
 | Open thread, body cached, not rendered | < 100 ms |
 | Local search over 100k messages | < 50 ms |
 
-Measure with Rune headless runs (`--trace`, `--script`).
+The Rust app used Rune headless runs (`--trace`, `--script`). Bloodmail measures offscreen navigation with `./blood/bench-navigation.sh`. See the [benchmark scope](../blood/README.md) and [remaining checks](ROADMAP.md#bloodmail-release-work).
 
 ## Crates
 
@@ -214,7 +214,7 @@ crates/
 
 **[M12](M12.md)** stores inline styles as UTF-8 byte ranges alongside plain draft text. The MIME renderer generates escaped HTML from those ranges and includes a plain-text alternative. The composer accepts only supported inline styles.
 
-Current status and next steps are in [ROADMAP.md](ROADMAP.md).
+The [Rust milestone index](ROADMAP.md#rust-reference-milestones) also covers M19 performance and recovery and M20 distribution.
 
 ## Risks
 

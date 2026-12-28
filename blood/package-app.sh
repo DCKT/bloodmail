@@ -26,12 +26,14 @@ if [ -z "$version" ]; then
     exit 2
 fi
 mkdir -p "$resources" "$macos"
-cp "$gui" "$macos/rune-mail"
-cp "$cli" "$macos/rmail"
+cp "$gui" "$macos/bloodmail"
+cp "$cli" "$macos/bloodmail-cli"
+cp "$repo_dir/LICENSE" "$resources/LICENSE"
 cp "$repo_dir/packaging/macos/Info.plist" "$plist"
 /usr/bin/plutil -replace CFBundleIdentifier -string dev.runemail.blood "$plist"
-/usr/bin/plutil -replace CFBundleDisplayName -string 'rune-mail Blood' "$plist"
-/usr/bin/plutil -replace CFBundleName -string 'rune-mail Blood' "$plist"
+/usr/bin/plutil -replace CFBundleDisplayName -string Bloodmail "$plist"
+/usr/bin/plutil -replace CFBundleName -string Bloodmail "$plist"
+/usr/bin/plutil -replace CFBundleExecutable -string bloodmail "$plist"
 /usr/bin/plutil -replace CFBundleShortVersionString -string "$version" "$plist"
 /usr/bin/plutil -replace CFBundleVersion -string "$build" "$plist"
 /usr/bin/plutil -replace LSMinimumSystemVersion -string 15.0 "$plist"
@@ -73,6 +75,6 @@ for size, codes in types.items():
 output.write_bytes(struct.pack(">4sI", b"icns", len(chunks) + 8) + chunks)
 PYTHON
 /usr/bin/plutil -lint "$plist"
-/usr/bin/codesign --force --sign - --timestamp=none "$macos/rmail"
+/usr/bin/codesign --force --sign - --timestamp=none "$macos/bloodmail-cli"
 /usr/bin/codesign --force --sign - --timestamp=none "$app"
 /usr/bin/codesign --verify --deep --strict "$app"

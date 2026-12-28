@@ -1,4 +1,4 @@
-# Blood application port
+# Bloodmail application port
 
 The workspace in `blood/` builds the GUI and CLI directly with Blood 0.0.25.
 The earlier Rust bridge has been removed. The existing Rust workspace remains
@@ -8,16 +8,17 @@ the reference for the schema, behavior, visuals and real-account checks.
 
 - `native/` implements the mailbox state, reader, composer, actions, settings
   and account selection. Objective-C binds AppKit, WebKit and the system
-  services. The GUI starts a sibling `rmail` worker for live mail.
+  services. The GUI starts a sibling `bloodmail-cli` worker for live mail.
 - `mail/` implements SQLite storage and migrations, Gmail authorization and
   sync, queued actions, draft recovery, MIME parsing and delivery. The
   native network bridge uses macOS APIs.
 - `html/` handles sanitization, isolated thread documents, inline images and
   link checks. `compose/` handles draft editing, formatting and attachments.
   `keymap/` provides Vim and Gmail presets, user overrides and commands.
-- `cli/` provides the standalone `rmail` entry point. The build, package,
+- `cli/` provides the standalone `bloodmail-cli` entry point. The build, package,
   fixture and verification scripts live at the top level of `blood/`.
-- The build stages both binaries and an ad hoc signed bundle in `target/blood`.
+- The build stages `bloodmail`, `bloodmail-cli` and an ad hoc signed `Bloodmail.app`
+  in `target/blood`.
   It uses the project logo and Swift icon renderer, then writes the ten PNG
   renditions directly into ICNS because `iconutil` rejected them in the sandbox.
   The bundle identifier is `dev.runemail.blood`. Finder startup uses a disposable
@@ -52,9 +53,15 @@ An earlier run under different machine load measured 52–89 ms. These timings
 include CLI startup. Cold startup and native UI timings remain open.
 
 `./blood/build-app.sh --archive 19` produces a local ZIP and SHA-256 checksum
-under `target/blood/archives/`. The workflow extracts the ZIP and validates the
-bundle metadata, both arm64 binaries, the icon, the disposable mailbox and the
-ad hoc signature before publishing the two files together.
+under `target/blood/archives/bloodmail-0.1.0-19-arm64/`. The workflow extracts
+the ZIP and validates the bundle metadata, both arm64 binaries, the icon, the
+disposable mailbox and the ad hoc signature before publishing the two files
+together.
+
+The Bloodmail rename passed `./blood/build-app.sh --verify` and
+`./blood/build-app.sh --archive 20`, each with 69 native tests and 63
+windowless fixture scripts. The archive contained `Bloodmail.app` and passed
+metadata, signature and checksum verification.
 
 ## Navigation performance
 
@@ -107,13 +114,12 @@ window check.
 
 ## Settings panel
 
-The Blood app follows the Rune panel's Appearance, Mail and Signature tabs.
+Bloodmail uses Appearance, Mail and Signature tabs.
 Appearance previews update the mailbox while the panel is open. Mail and
 signature edits stay staged until Save. Cancel restores the original
 appearance and mailbox position. The signature editor uses the current
 individual mailbox and shows an unavailable state in All accounts. The
-default email app row shows the Rune panel's installed-app guidance. The
-Blood bundle has no mailto registration.
+default email app row describes Bloodmail’s lack of mailto registration.
 
 The windowless fixture checks tab and row navigation, numeric entry and
 limits, both tab resets, appearance preview and cancellation, saving to
@@ -122,7 +128,7 @@ and per-account signature staging, cancellation and clearing.
 
 Detached AppKit snapshots cover the three tabs at 1180 × 720 in Light and
 520 × 440 in Dark. At 1180 × 720 the dialog bounds were within 1.5 points of
-the Rune reference. A detached native harness also checked modal accessibility,
+the original layout. A detached native harness also checked modal accessibility,
 click-away hit testing, exact list offset restoration, signature staging and
 400 × 300 content scrolling. Native window focus, signature IME and scroll
 gestures remain manual checks.
@@ -134,12 +140,11 @@ also passed with both 511 and 100,000 synthetic threads.
 
 ## Remaining work
 
-The current AppKit layout and tree contract differ from Rune. Compare native
-windows side by side before claiming visual parity. Check keyboard focus, IME,
+The AppKit layout and tree contract differ from the original implementation.
+Compare native windows side by side to check visual parity. Check keyboard focus, IME,
 selection, reader navigation, native dialogs, clipboard and attachment handling
 on a Mac. Compare palette completion and keyboard-only dialogs with the
-Rust reference. The Blood
-bundle has no system mailto registration. The app handles
+Rust reference. The Bloodmail bundle has no system mailto registration. The app handles
 an explicit `--mailto` argument and reader mailto links. Distribution signing,
 notarization and automatic updates still need a separate workflow.
 Verify Gmail authorization, Keychain access, sync, notifications and delivery

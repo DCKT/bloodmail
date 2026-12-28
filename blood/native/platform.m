@@ -312,7 +312,7 @@ int32_t rmail_ui_open(void) {
         active.window.delegate = active;
         active.window.nextResponder = active;
         active.nextResponder = NSApp;
-        active.window.title = @"rune-mail";
+        active.window.title = @"Bloodmail";
         active.window.titleVisibility = NSWindowTitleHidden;
         active.window.titlebarAppearsTransparent = YES;
         active.window.minSize = NSMakeSize(400, 300);
@@ -694,7 +694,7 @@ static CGFloat settings_mail(NSView *view, CGFloat y, CGFloat width, NSDictionar
         @"Show unread Inbox counts while inactive. Choose On and save to check macOS permission.",
         @"Type a delay of 0–300 seconds for new messages. Choose 0 to send immediately.",
         @"Choose 1–3650 days for the next initial or full sync after restart. Existing mail stays on disk.",
-        @"Open the installed rune-mail.app to change this macOS setting."
+        @"Bloodmail can’t register as the default email app."
     ];
     CGFloat start = y;
     for (NSUInteger i = 0; i < labels.count; i++) {
@@ -1680,7 +1680,7 @@ int32_t rmail_run_worker(const uint8_t *mode_bytes, size_t mode_len, const uint8
         if (!db.isAbsolutePath || active.workers[db].running) return 1;
         NSString *selfPath = NSProcessInfo.processInfo.arguments.firstObject;
         NSURL *bin = [NSURL fileURLWithPath:selfPath.stringByResolvingSymlinksInPath];
-        NSURL *workerURL = [bin.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"rmail"];
+        NSURL *workerURL = [bin.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"bloodmail-cli"];
         NSTask *task = [NSTask new];
         task.executableURL = workerURL;
         task.arguments = [mode isEqualToString:@"sync"] ? @[mode, @"--watch", @"--days", [@(days) stringValue]] : @[mode];
@@ -1831,7 +1831,7 @@ void rmail_notify(uint64_t count) {
     @autoreleasepool {
         if (!count || !active.window || NSApp.active || !NSBundle.mainBundle.bundleIdentifier.length) return;
         UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-        content.title = @"rune-mail";
+        content.title = @"Bloodmail";
         content.body = [NSString stringWithFormat:@"%llu new unread Inbox message%@", count, count == 1 ? @"" : @"s"];
         UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:NSUUID.UUID.UUIDString content:content trigger:nil];
         [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:request withCompletionHandler:nil];
@@ -1849,7 +1849,7 @@ int32_t rmail_search(const uint8_t *db_bytes, size_t db_len, const uint8_t *quer
         NSTask *task = [NSTask new];
         NSString *selfPath = NSProcessInfo.processInfo.arguments.firstObject;
         NSURL *bin = [NSURL fileURLWithPath:selfPath.stringByResolvingSymlinksInPath];
-        task.executableURL = [bin.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"rmail"];
+        task.executableURL = [bin.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"bloodmail-cli"];
         task.arguments = @[@"search", @"--online", query];
         NSMutableDictionary *environment = NSProcessInfo.processInfo.environment.mutableCopy;
         environment[@"RUNE_MAIL_DB"] = path;
