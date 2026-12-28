@@ -1,0 +1,132 @@
+namespace mail
+
+priv fn fixture() -> Database needs { Sqlite } fails { Error } {
+    let db = open_flags(":memory:", 6, 0)?
+    errdefer close(move db)
+    execute(db, "CREATE TABLE threads (id TEXT PRIMARY KEY, subject TEXT, snippet TEXT, senders TEXT, last_date INTEGER, message_count INTEGER, unread_count INTEGER)")?
+    execute(db, "CREATE TABLE messages (seq INTEGER PRIMARY KEY, id TEXT, thread_id TEXT, internal_date INTEGER, snippet TEXT, subject TEXT, from_addr TEXT, to_addr TEXT, cc_addr TEXT, date_header TEXT, fts_key INTEGER)")?
+    execute(db, "CREATE TABLE bodies (message_id TEXT PRIMARY KEY, text TEXT, html_unsanitized TEXT, raw BLOB, attachment_names TEXT)")?
+    execute(db, "CREATE TABLE labels (id TEXT PRIMARY KEY, name TEXT, kind TEXT)")?
+    execute(db, "CREATE TABLE message_labels (message_id TEXT, label_id TEXT, PRIMARY KEY (message_id, label_id))")?
+    execute(db, "CREATE TABLE thread_labels (label_id TEXT, thread_id TEXT, last_date INTEGER, PRIMARY KEY (label_id, thread_id))")?
+    execute(db, "CREATE VIRTUAL TABLE fts USING fts5(subject, sender, recipients, body, tokenize = 'unicode61 remove_diacritics 2', prefix = '3 4')")?
+    execute(db, "INSERT INTO threads VALUES ('a','Trip','Next train','Mina',400,2,1), ('b','Shopping','Olives','Jules',400,1,0), ('c','Spam','Trains','Bo',500,1,1)")?
+    execute(db, "INSERT INTO messages VALUES
+        (1,'a2','a',400,'Next train','Trip','Mina','Jules','','Wed',400002),
+        (2,'a1','a',300,'Reserve the earlier train','Trip','Jules','Mina','','Tue',300001),
+        (3,'b1','b',400,'Olives','Shopping','Jules','Mina','','Wed',400003),
+        (4,'c1','c',500,'Trains','Spam','Bo','Mina','','Fri',500004)")?
+    execute(db, "INSERT INTO bodies VALUES ('a2','Next train: Zürich 🛤','<p>Text</p>',X'00616263','Schedule.pdf'), ('a1',NULL,NULL,NULL,'')")?
+    execute(db, "INSERT INTO thread_labels VALUES ('INBOX','a',400),('INBOX','b',400),('SPAM','c',500),('user-label','c',500),('user-label','a',400)")?
+    execute(db, "INSERT INTO message_labels VALUES ('a1','INBOX'),('a1','user-label'),('a2','INBOX'),('a2','UNREAD'),('b1','INBOX'),('c1','SPAM'),('c1','UNREAD'),('c1','user-label')")?
+    execute(db, "INSERT OR IGNORE INTO thread_labels SELECT l.label_id, t.id, t.last_date
+        FROM message_labels l JOIN messages m ON m.id = l.message_id JOIN threads t ON t.id = m.thread_id")?
+    execute(db, "INSERT INTO labels VALUES ('user-label','Voyagé','user')")?
+    execute(db, "INSERT INTO fts(rowid, subject, sender, recipients, body)
+        SELECT m.fts_key, m.subject, m.from_addr, m.to_addr,
+            CASE WHEN b.text IS NULL THEN m.snippet ELSE b.text END
+        FROM messages m LEFT JOIN bodies b ON b.message_id = m.id")?
+    move db
+}
+
+test "folder scope and keyset pagination preserve date ties" {
+    provide { Sqlite } {
+        let db = fixture()?
+        defer close(move db)
+        let first = list(db, "INBOX", 1, 0)?
+        assert first.len() == 1
+        assert first[0].id == "b"
+        let second = list_after(db, "INBOX", 1, Cursor { last_date: 400, thread_id: "b" })?
+        assert second.len() == 1
+        assert second[0].id == "a"
+        assert count(db, "ALL")? == 2
+        assert count(db, "user-label")? == 1
+        assert unread_count(db, "SPAM")? == 1
+        assert unread_count(db, "INBOX")? == 1
+        assert inbox_summary(db, "a")?.is_some()
+        assert inbox_summary(db, "c")?.is_none()
+        execute(db, "DELETE FROM thread_labels WHERE thread_id='a' AND label_id='INBOX'")?
+        assert inbox_summary(db, "a")?.is_none()
+        assert thread_summary(db, "a")?.is_some()
+    }
+}
+
+test "thread detail preserves empty and absent fields, bytes, order, and UTF-8" {
+    provide { Sqlite } {
+        let db = fixture()?
+        defer close(move db)
+        let rows = thread(db, "a")?
+        assert rows.len() == 2
+        assert rows[0].id == "a1"
+        assert rows[0].has_body
+        assert rows[0].text.is_none()
+        assert rows[0].html.is_none()
+        assert rows[0].attachment_names.is_empty()
+        assert rows[1].labels.contains("UNREAD")
+        assert rows[1].attachment_names.contains("Schedule.pdf")
+        assert rows[1].text == .Some("Next train: Zürich 🛤")
+        let raw = raw_message(db, "a2")?
+        assert raw == .Some([0, 'a', 'b', 'c'])
+        let missing_body = thread(db, "b")?
+        assert !missing_body[0].has_body
+        assert missing_body[0].attachment_names.is_empty()
+        assert thread(db, "' OR 1 = 1")?.is_empty()
+    }
+}
+
+test "search ranks by newest matching message and supports local Gmail operators" {
+    provide { Sqlite } {
+        let db = fixture()?
+        defer close(move db)
+        let results = search(db, "train", 10)?
+        assert results.len() == 1
+        assert results[0].thread.id == "a"
+        assert results[0].excerpt.contains("[train]")
+        assert results[0].excerpt.contains("Zürich")
+        assert search(db, "subject:tri from:mina", 10)?.is_empty()
+        assert search(db, "from:mina subject:tri", 10)?.len() == 1
+        assert search(db, "\"earlier train\"", 10)?[0].excerpt.contains("[earlier train]")
+        assert search(db, "has:attachment is:unread", 10)?.len() == 1
+        assert search(db, "label:VOYAGÉ after:1970/01/01 before:1970-01-02", 10)?.len() == 1
+        assert search(db, "label:spam train", 10)?[0].thread.id == "c"
+        assert search(db, "-train", 10)?[0].thread.id == "b"
+        assert search(db, "train -subject:Trip", 10)?.is_empty()
+        assert search(db, "    …", 10)?.is_empty()
+        assert search(db, "\"train\"bad", 10)?.is_empty()
+        assert search(db, "after:2020-02-31", 10)?.is_empty()
+        assert search(db, "is:nothing", 10)?.is_empty()
+        assert search(db, "-is:starred", 10)?.len() == 2
+        assert search(db, "is:unread -is:starred", 10)?.len() == 1
+        assert search(db, "train -is:unread", 10)?[0].excerpt.contains("earlier")
+        assert search(db, "tr", 10)?.is_empty()
+        assert search(db, "tra", 10)?.len() == 1
+        assert search(db, "train", 0)?.is_empty()
+        assert search(db, "train", 1)?.len() == 1
+        assert search(db, "' OR '1'='1", 10)?.is_empty()
+    }
+}
+
+test "search batches count distinct threads and rank clamped dates correctly" {
+    provide { Sqlite } {
+        let db = fixture()?
+        defer close(move db)
+        let base = MAX_SEARCH_KEY_DATE * 1024
+        execute(db, "INSERT INTO threads VALUES ('large','Large','', '', 900, 401, 0), ('other','Other','', '', 901, 1, 0)")?
+        execute(db, "INSERT INTO messages VALUES (5,'o','other',901,'','Common original','','','','',922624)")?
+        execute(db, "INSERT INTO threads VALUES ('extreme','Extreme','', '', 902, 1, 0)")?
+        run(db, "INSERT INTO messages VALUES (6,'e','extreme',?1,'','Common extreme','','','','',?2)",
+           [.Int(std.i64.MAX), .Int(base)])?
+        run(db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 401)
+            INSERT INTO messages SELECT i+10, 'large-'||i, 'large', ?1+i, '', 'Common latest', '', '', '', '', ?2+i FROM n",
+            [.Int(MAX_SEARCH_KEY_DATE), .Int(base)])?
+        execute(db, "INSERT INTO fts(rowid, subject) SELECT fts_key, subject FROM messages WHERE seq >= 5")?
+        let hits = search(db, "common", 3)?
+        assert hits.len() == 3
+        assert hits[0].thread.id == "extreme"
+        assert hits[0].excerpt == "[Common] extreme"
+        assert hits[1].thread.id == "large"
+        assert hits[1].excerpt == "[Common] latest"
+        assert hits[2].thread.id == "other"
+        assert search(db, "common", 1)?[0].thread.id == "extreme"
+    }
+}

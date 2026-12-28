@@ -1,0 +1,295 @@
+namespace rune_mail.keymap
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Code {
+    Char(std.text.Char)
+    Enter
+    Esc
+    Tab
+    Space
+    Backspace
+    Delete
+    Up
+    Down
+    Left
+    Right
+    Home
+    End
+    PageUp
+    PageDown
+    F(u8)
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub struct Mods {
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    pub cmd: bool = false
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub struct Key {
+    priv code: Code
+    priv mods: Mods
+}
+
+pub fn Key.new(code: Code, mods: Mods) -> Key {
+    let canonical = code
+    let normalized = mods
+    if code is .Char(scalar) {
+        if scalar == ' ' {
+            canonical = .Space
+        } else if std.text.is_alphabetic(scalar) {
+            if mods.ctrl || mods.alt || mods.cmd {
+                canonical = .Char(std.text.lower_char(scalar))
+            } else {
+                if mods.shift { canonical = .Char(upper_first(scalar)) }
+                normalized.shift = false
+            }
+        } else {
+            normalized.shift = false
+        }
+    }
+    Key { code: canonical, mods: normalized }
+}
+
+// Unicode uppercase expansions contribute only their first scalar to a key.
+priv fn upper_first(scalar: std.text.Char) -> std.text.Char {
+    let value: u32 = scalar
+    match value {
+        7834 => 65
+        64256 | 64257 | 64258 | 64259 | 64260 => 70
+        7830 => 72
+        496 => 74
+        223 | 64261 | 64262 => 83
+        7831 => 84
+        7832 => 87
+        7833 => 89
+        329 => 700
+        8116 => 902
+        8132 => 905
+        8180 => 911
+        8115 | 8118 | 8119 | 8124 => 913
+        8131 | 8134 | 8135 | 8140 => 919
+        912 | 8146 | 8147 | 8150 | 8151 => 921
+        8164 => 929
+        944 | 8016 | 8018 | 8020 | 8022 | 8162 | 8163 | 8166 | 8167 => 933
+        8179 | 8182 | 8183 | 8188 => 937
+        1415 => 1333
+        64275 | 64276 | 64277 | 64279 => 1348
+        64278 => 1358
+        8064 | 8072 => 7944
+        8065 | 8073 => 7945
+        8066 | 8074 => 7946
+        8067 | 8075 => 7947
+        8068 | 8076 => 7948
+        8069 | 8077 => 7949
+        8070 | 8078 => 7950
+        8071 | 8079 => 7951
+        8080 | 8088 => 7976
+        8081 | 8089 => 7977
+        8082 | 8090 => 7978
+        8083 | 8091 => 7979
+        8084 | 8092 => 7980
+        8085 | 8093 => 7981
+        8086 | 8094 => 7982
+        8087 | 8095 => 7983
+        8096 | 8104 => 8040
+        8097 | 8105 => 8041
+        8098 | 8106 => 8042
+        8099 | 8107 => 8043
+        8100 | 8108 => 8044
+        8101 | 8109 => 8045
+        8102 | 8110 => 8046
+        8103 | 8111 => 8047
+        8114 => 8122
+        8130 => 8138
+        8178 => 8186
+        _ => std.text.upper_char(scalar)
+    }
+}
+
+pub fn Key.try_new(code: Code, mods: Mods) -> Option<Key> {
+    if code is .F(number) {
+        if number < 1 || number > 12 { return .None }
+    }
+    .Some(Key.new(code, mods))
+}
+
+pub fn Key.code(key: Key) -> Code { key.code }
+
+pub fn Key.mods(key: Key) -> Mods { key.mods }
+
+pub fn Key.digit(key: Key) -> Option<u32> {
+    if key.mods != (Mods {}) { return .None }
+    if key.code is .Char(scalar) {
+        if scalar >= '0' && scalar <= '9' { let value: u32 = scalar
+            return .Some(value - '0') }
+    }
+    .None
+}
+
+pub fn Key.is_escape(key: Key) -> bool {
+    (key.code == .Esc && key.mods == (Mods {})) ||
+        (key.code == .Char(std.text.Char('[')) && key.mods == (Mods { ctrl: true }))
+}
+
+pub fn Key.notation(key: Key) -> str {
+    if key.code is .Char(scalar) {
+        if key.mods == (Mods {}) && scalar != '<' && scalar != '>' {
+            return std.text.from_scalar(scalar)
+        }
+    }
+    let text = "<"
+    if key.mods.ctrl { text.push("C-") }
+    if key.mods.shift { text.push("S-") }
+    if key.mods.alt { text.push("A-") }
+    if key.mods.cmd { text.push("D-") }
+    let code = match key.code {
+        .Char('<') => "lt"
+        .Char('>') => "gt"
+        .Char(scalar) => std.text.from_scalar(scalar)
+        .Enter => "CR"
+        .Esc => "Esc"
+        .Tab => "Tab"
+        .Space => "Space"
+        .Backspace => "BS"
+        .Delete => "Del"
+        .Up => "Up"
+        .Down => "Down"
+        .Left => "Left"
+        .Right => "Right"
+        .Home => "Home"
+        .End => "End"
+        .PageUp => "PageUp"
+        .PageDown => "PageDown"
+        .F(number) => "F$number"
+    }
+    text.push(code)
+    text.push(">")
+    text
+}
+
+pub fn format_sequence(keys: [Key]) -> str {
+    let text = ""
+    for key in keys { text.push(key.notation()) }
+    text
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let result = ""
+    for char in text.chars() {
+        let scalar: u32 = char
+        let c = if scalar >= 'A' && scalar <= 'Z' { scalar + 32 } else { scalar }
+        std.text.push_scalar(mut result, c)
+    }
+    result
+}
+
+priv fn parse_code(name: str) -> Option<Code> {
+    match ascii_lower(name) {
+        "cr" | "enter" | "return" => .Some(.Enter)
+        "esc" | "escape" => .Some(.Esc)
+        "tab" => .Some(.Tab)
+        "space" => .Some(.Space)
+        "bs" | "backspace" => .Some(.Backspace)
+        "del" | "delete" => .Some(.Delete)
+        "up" => .Some(.Up)
+        "down" => .Some(.Down)
+        "left" => .Some(.Left)
+        "right" => .Some(.Right)
+        "home" => .Some(.Home)
+        "end" => .Some(.End)
+        "pageup" => .Some(.PageUp)
+        "pagedown" => .Some(.PageDown)
+        "lt" => .Some(.Char(std.text.Char('<')))
+        "gt" => .Some(.Char(std.text.Char('>')))
+        "f1" => .Some(.F(1))
+        "f2" => .Some(.F(2))
+        "f3" => .Some(.F(3))
+        "f4" => .Some(.F(4))
+        "f5" => .Some(.F(5))
+        "f6" => .Some(.F(6))
+        "f7" => .Some(.F(7))
+        "f8" => .Some(.F(8))
+        "f9" => .Some(.F(9))
+        "f10" => .Some(.F(10))
+        "f11" => .Some(.F(11))
+        "f12" => .Some(.F(12))
+        _ => {
+            let code: Option<Code> = .None
+            for scalar in name.chars() {
+                if code.is_some() { return .None }
+                code = .Some(.Char(std.text.Char(scalar)))
+            }
+            code
+        }
+    }
+}
+
+priv fn parse_chord(inner: str) -> Key fails { KeymapError } {
+    let mods = Mods {}
+    let start: u64 = 0
+    while start + 2 < inner.len() && inner.byte(start + 1) == 45 {
+        match inner.byte(start) {
+            67 | 99 => mods.ctrl = true
+            83 | 115 => mods.shift = true
+            65 | 97 | 77 | 109 => mods.alt = true
+            68 | 100 => mods.cmd = true
+            _ => break
+        }
+        start += 2
+    }
+    let name = inner[start..inner.len()]
+    let .Some(code) = parse_code(name) else {
+        fail KeymapError { message: "unknown key name \"$name\"" }
+    }
+    if code is .Char(scalar) {
+        if mods.shift && !std.text.is_alphabetic(scalar) {
+            let key = std.text.from_scalar(scalar)
+            fail KeymapError {
+                message: "S- only applies to letters; write the shifted character itself instead of <S-$key>"
+            }
+        }
+    }
+    Key.new(code, mods)
+}
+
+priv fn notation_error(input: str, reason: str) -> KeymapError {
+    KeymapError { message: "invalid key notation \"$input\": $reason" }
+}
+
+pub fn parse_sequence(input: str) -> Vec<Key> fails { KeymapError } {
+    let keys: Vec<Key> = []
+    let offset: u64 = 0
+    while offset < input.len() {
+        let scalar = std.text.scalar_at(input, offset)
+        if scalar == '<' {
+            let end = input.find_from(">", offset + 1) catch {
+                NotFound { .. } => fail notation_error(input, "unterminated '<' (write a literal '<' as <lt>)")
+            }
+            if end == offset + 1 { fail notation_error(input, "empty <>") }
+            let key = parse_chord(input[offset + 1..end]) catch {
+                e => fail notation_error(input, e.message)
+            }
+            keys.push(key)
+            offset = end + 1
+        } else {
+            if !std.text.is_whitespace(std.text.Char(scalar)) { keys.push(Key.new(.Char(std.text.Char(scalar)), Mods {})) }
+            offset += scalar_width(scalar)
+        }
+    }
+    if keys.is_empty() { fail notation_error(input, "empty key sequence") }
+    keys
+}
+
+priv fn scalar_width(scalar: u32) -> u64 {
+    if scalar < 128 { 1 } else if scalar < 2048 { 2 } else if scalar < 65536 { 3 } else { 4 }
+}
+
+pub fn Key.parse(input: str) -> Key fails { KeymapError } {
+    let sequence = parse_sequence(input)?
+    if sequence.len() != 1 { fail notation_error(input, "expected exactly one key") }
+    sequence[0]
+}

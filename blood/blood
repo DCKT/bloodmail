@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+repo_dir=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." && pwd -P)
+toolchain="$repo_dir/target/blood/toolchains/v0.0.25"
+
+if [ ! -x "$toolchain/blood" ] || [ ! -s "$toolchain/std-store/sysroot.k2" ]; then
+    printf 'Run %s/blood/setup.sh to install Blood and its standard library.\n' "$repo_dir" >&2
+    exit 1
+fi
+
+# Blood requires its cache to be outside the Git checkout.
+scratch=$(mktemp -d /tmp/rune-mail-blood.XXXXXX)
+trap 'rm -rf -- "$scratch"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+export TMPDIR="$scratch" BLOOD_CACHE_DIR="$scratch/cache" BLOOD_DB="$scratch/store"
+export BLOOD_OBJ_CACHE="$scratch/objects" BLOOD_PKG_CACHE="$scratch/packages"
+export BLOOD_STD_STORE="$toolchain/std-store" BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0 BLOOD_CALLS=off
+
+"$toolchain/blood" "$@"

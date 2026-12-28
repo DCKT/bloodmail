@@ -1,0 +1,46 @@
+namespace mail
+
+test "old draft content decodes and reply kind follows the Rust serde shape" {
+    let early = decode_json<Draft>("{\"id\":\"a\",\"kind\":\"New\",\"to\":[],\"cc\":[],\"bcc\":[],\"subject\":\"hi\",\"body\":\"body\",\"updated_at\":10,\"in_reply_to\":null,\"references\":[],\"thread_id\":null}")?
+    assert early.id == "a"
+    assert early.attachments.is_empty()
+    assert early.formatting.is_empty()
+    let reply: DraftKind = .Reply { thread: "a", message: "b" }
+    assert std.json.encode(reply) == "{\"Reply\":{\"thread\":\"a\",\"message\":\"b\"}}"
+}
+
+test "writer lock, versions, draft persistence, delayed send, and cancel" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("blood-mail-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = dir.join("mail.db")?
+        let db = open_writer(path)?
+        defer close(move db)
+        let locked = try open_writer(path)
+        match move locked {
+            .Ok(other) => {
+                close(move other)
+                assert false
+            }
+            .Err(Error.WriterLock) => ()
+            .Err(_) => { assert false }
+        }
+        assert schema_version(db)? == 6
+        let input = Draft { id: "local-a", subject: "Stay", body: "Text" }
+        save_draft(db, input, 1000)?
+        let reader = open(path)?
+        defer close(move reader)
+        assert drafts(reader)?.len() == 1
+        queue_send(db, input, 1200, "340282366920938463463374607431768211455", 11200)?
+        assert drafts(reader)?.is_empty()
+        let queued = outbox(reader)?
+        assert queued[0].id == "340282366920938463463374607431768211455"
+        assert queued[0].draft.updated_at == 1200
+        assert !cancel_send(db, queued[0].id, 11200, 11500)?
+        assert cancel_send(db, queued[0].id, 11199, 11500)?
+        assert outbox(reader)?.is_empty()
+        assert draft(reader, "local-a")?.is_some()
+        assert delete_draft(db, "local-a", 13000)?
+        assert drafts(reader)?.is_empty()
+    }
+}

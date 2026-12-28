@@ -1,0 +1,101 @@
+namespace rune_mail.keymap
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Action(Action, u32)
+    Pending
+    Unbound
+    Cancelled
+}
+
+pub struct Engine {
+    priv keymap: Keymap
+    priv pending: str
+    priv count: Option<u32>
+    priv active: Option<KeyContext>
+    priv last_ms: u64
+}
+
+pub fn Engine.new(preset: Preset) -> Engine {
+    Engine.from_keymap(Keymap.builtin(preset))
+}
+
+pub fn Engine.from_keymap(move keymap: Keymap) -> Engine {
+    Engine { keymap: move keymap, pending: "", count: .None, active: .None, last_ms: 0 }
+}
+
+pub fn Engine.configure(mut engine: Engine, preset: Preset, config: Config) fails { KeymapError } {
+    engine.keymap = Keymap.build(preset, config)?
+    engine.reset()
+}
+
+pub fn Engine.reset(mut engine: Engine) {
+    engine.pending.clear()
+    engine.count = .None
+}
+
+pub fn Engine.pending_text(engine: Engine) -> str {
+    if engine.count is .Some(count) { "$count${engine.pending}" } else { engine.pending.clone() }
+}
+
+pub fn Engine.pending_count(engine: Engine) -> Option<u32> { engine.count }
+
+pub fn Engine.preset(engine: Engine) -> Preset { engine.keymap.preset }
+
+pub fn Engine.bindings(engine: Engine, mode: Mode, context: Context) -> Vec<Binding> {
+    engine.keymap.bindings(mode, context)
+}
+
+pub fn Engine.deadline(engine: Engine) -> Option<u64> {
+    if engine.pending.is_empty() { .None } else {
+        .Some(std.u64.saturating_add(engine.last_ms, engine.keymap.timeout_ms))
+    }
+}
+
+pub fn Engine.expired(engine: Engine, now_ms: u64) -> bool {
+    let .Some(deadline) = engine.deadline() else { return false }
+    now_ms >= deadline
+}
+
+pub fn Engine.tick(mut engine: Engine, now_ms: u64) -> Option<Outcome> {
+    if !engine.expired(now_ms) { return .None }
+    engine.reset()
+    .Some(.Cancelled)
+}
+
+pub fn Engine.feed_notation(mut engine: Engine, mode: Mode, context: Context, notation: str, now_ms: u64) -> Outcome fails { KeymapError } {
+    engine.feed(mode, context, Key.parse(notation)?, now_ms)
+}
+
+pub fn Engine.feed(mut engine: Engine, mode: Mode, context: Context, key: Key, now_ms: u64) -> Outcome {
+    let active = KeyContext { mode, context }
+    if engine.active != (.Some(active)) || engine.expired(now_ms) { engine.reset() }
+    engine.active = .Some(active)
+    if mode.passthrough() {
+        let action = engine.keymap.lookup_display(mode, context, key.notation())
+        if action is .Some(bound) { return .Action(bound, 1) }
+        return .Unbound
+    }
+    if engine.keymap.counts && engine.pending.is_empty() {
+        if key.digit() is .Some(digit) {
+            if digit != 0 || engine.count.is_some() {
+                let current = engine.count ?? 0
+                engine.count = .Some(std.num.min(current * 10 + digit, 99999))
+                return .Pending
+            }
+        }
+    }
+    if key.is_escape() && engine.pending.is_empty() && engine.count.is_some() {
+        engine.reset()
+        return .Cancelled
+    }
+    let had_input = !engine.pending.is_empty() || engine.count.is_some()
+    engine.pending.push(key.notation())
+    engine.last_ms = now_ms
+    if engine.keymap.has_prefix(mode, context, engine.pending) { return .Pending }
+    let action = engine.keymap.lookup_display(mode, context, engine.pending)
+    let count = engine.count ?? 1
+    engine.reset()
+    if action is .Some(bound) { return .Action(bound, count) }
+    if had_input { .Cancelled } else { .Unbound }
+}

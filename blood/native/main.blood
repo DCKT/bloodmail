@@ -1,0 +1,1292 @@
+namespace rune_mail.native
+
+priv struct App {
+    state: State
+    keys: rune_mail.keymap.Engine
+    rows: Vec<mail.ThreadSummary> = []
+    messages: Vec<mail.Message> = []
+    labels: Vec<mail.Label> = []
+    unread: u64 = 0
+    account: str = ""
+    undo: Vec<Vec<Undo>> = []
+    redo: Vec<Vec<Undo>> = []
+    path: str = ""
+    preferences: Preferences = Preferences {}
+    snoozes: Snoozes = Snoozes {}
+    snooze_source: str = ""
+    snooze_writable: bool = true
+    next_wake: i64 = 0
+    saved: Vec<Vec<str>> = []
+    saved_path: str = ""
+    saved_source: str = ""
+    saved_writable: bool = true
+    can_write: bool = false
+    editor: rune_mail.compose.Composer = rune_mail.compose.Composer.new()
+    draft_id: str = ""
+    draft_normal: bool = false
+    draft_changed: i64 = 0
+    draft_return: Pane = .Mailbox
+    send_id: str = ""
+    remote_images: bool = false
+    cids: Map<str, Vec<rune_mail.html.Cid>> = Map.new()
+    hint: str = ""
+    headless: bool = false
+    reader_links: Vec<rune_mail.html.Link> = []
+    primary: str = ""
+    live: bool = false
+    worker: str = ""
+    accounts: Vec<Account> = []
+    switch_path: str = ""
+    unified: bool = false
+    switch_unified: bool = false
+    routes: Map<str, Route> = Map.new()
+    reader: Route = Route {}
+    draft_path: str = ""
+    draft_owner: str = ""
+    send_path: str = ""
+    online: Map<str, Vec<str>> = Map.new()
+    arrivals: Map<str, u64> = Map.new()
+    edit_failed: bool = false
+    held: Map<str, mail.HeldDraft> = Map.new()
+    recovery: Option<mail.HeldDraft> = .None
+    settings: SettingsPanel = SettingsPanel {}
+    restore_list_offset: bool = false
+    pending_mailto: str = ""
+    navigation_only: bool = false
+    reveal_selection: bool = false
+    navigation_patches: u64 = 0
+    visible_rows: u64 = 16
+    overlay_selection: Option<u64> = .None
+    label_filtering: bool = false
+    label_filter: str = ""
+    scroll_index: Option<u64> = .None
+    sections: Map<u64, str> = Map.new()
+    section_count: Vec<u64> = []
+}
+
+priv fn refresh(mut app: App, db: mail.Database) needs { mail.Sqlite, std.sys.Clock, Platform } fails { mail.Error } {
+    if app.state.overlay == .Snooze { app.state.overlay = .None }
+    if app.live && !app.can_write && !app.unified {
+        app.rows.clear()
+        app.unread = 0
+        return
+    }
+    let rows: Vec<mail.ThreadSummary> = []
+    let routes: Map<str, Route> = Map.new()
+    let unread: u64 = 0
+    app.next_wake = 0
+    if app.unified {
+        for i in 0..app.accounts.len() {
+            let item = app.accounts[i]
+            if item.signed_out { continue }
+            let own = mail.open(item.path)?
+            defer mail.close(move own)
+            let snoozes = if item.path == app.path { app.snoozes.clone() } else { read_snoozes(item) }
+            let (listed, count) = account_rows(mut app, own, item, snoozes)?
+            unread += count
+            for thread in listed {
+                let key = "$i:${thread.id}"
+                routes.insert(key.clone(), Route { id: thread.id.clone(), path: item.path.clone(), owner: item.owner.clone() })
+                let copy = thread.clone()
+                copy.id = key
+                rows.push(move copy)
+            }
+        }
+        rows.sort_by { a, b => if a.last_date == b.last_date { a.id.cmp(b.id) } else { b.last_date.cmp(a.last_date) } }
+    } else {
+        let item = Account { owner: app.account.clone(), path: app.path.clone() }
+        let snoozes = app.snoozes.clone()
+        let (listed, count) = account_rows(mut app, db, item, snoozes)?
+        rows = listed
+        unread = count
+    }
+    app.routes = routes
+    let found = false
+    for row in rows {
+        if row.id == app.state.selected_id { found = true }
+    }
+    if app.state.pane == .Reader && !app.state.selected_id.is_empty() && !found {
+        app.state.pane = .Mailbox
+        if app.state.overlay != .Settings { app.state.overlay = .None }
+        app.messages.clear()
+    }
+    let selected = if rows.is_empty() { 0 } else { std.num.min(app.state.selected, rows.len() - 1) }
+    for i in 0..rows.len() {
+        if rows[i].id == app.state.selected_id { selected = i }
+    }
+    app.rows = rows
+    if !app.unified && app.state.scope == "DRAFT" { held_drafts(mut app, db)? }
+    else { app.held.clear() }
+    app.unread = unread
+    app.sections.clear()
+    app.section_count.clear()
+    let today = civil_time(now_ms()).date
+    let last = ""
+    let next: u64 = 0
+    for i in 0..app.rows.len() {
+        if i < next {
+            app.section_count.push(app.sections.len())
+            continue
+        }
+        let section = section_title(civil_time(app.rows[i].last_date).date, today)
+        if last != section {
+            app.sections.insert(i, section.clone())
+            last = section.clone()
+        }
+        // Folder rows are newest first. Search rows follow matching messages,
+        // so their thread dates need to be evaluated individually.
+        if app.state.query.is_empty() {
+            let lo = i + 1
+            let hi = app.rows.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if section_title(civil_time(app.rows[mid].last_date).date, today) == section {
+                    lo = mid + 1
+                } else { hi = mid }
+            }
+            next = lo
+        }
+        app.section_count.push(app.sections.len())
+    }
+    choose_row(mut app, selected)
+}
+
+priv fn account_rows(mut app: App, db: mail.Database, account: Account, snoozes: Snoozes) -> (Vec<mail.ThreadSummary>, u64)
+    needs { mail.Sqlite, std.sys.Clock } fails { mail.Error } {
+    let rows: Vec<mail.ThreadSummary> = []
+    let unread: u64 = 0
+    if app.state.query.is_empty() {
+        let scope = app.state.scope.clone()
+        let now = now_ms()
+        snoozes.threads.for_each { _, deadline =>
+            if deadline > now && (app.next_wake == 0 || deadline < app.next_wake) {
+                app.next_wake = deadline
+            }
+        }
+        if scope == "DRAFT" {
+            for draft in mail.drafts(db)? {
+                rows.push(mail.ThreadSummary {
+                    id: draft.id.clone(), subject: draft.subject.clone(), snippet: draft.body.clone(),
+                    senders: account.owner.clone(), last_date: draft.updated_at, message_count: 1, unread_count: 0,
+                })
+            }
+        } else if scope == "SNOOZED" {
+            for id in snoozes.threads.keys_view() {
+                let deadline = snoozes.threads.lookup(id) ?? 0
+                if deadline > now && mail.inbox_summary(db, id)? is .Some(thread) {
+                    if thread.unread_count > 0 { unread += 1 }
+                    rows.push(move thread)
+                }
+            }
+            rows.sort_by { a, b => b.last_date.cmp(a.last_date) }
+        } else {
+            let listed = mail.list(db, scope, std.i64.MAX.to_u64(), 0)?
+            if scope == "INBOX" && app.next_wake > 0 {
+                for thread in listed {
+                    if (snoozes.threads.lookup(thread.id) ?? 0) <= now {
+                        if thread.unread_count > 0 { unread += 1 }
+                        rows.push(thread.clone())
+                    }
+                }
+            } else {
+                rows = listed
+                for thread in rows {
+                    if thread.unread_count > 0 { unread += 1 }
+                }
+            }
+        }
+    } else {
+        let hits = mail.search(db, app.state.query, 200)?
+        for hit in hits {
+            let thread = hit.thread
+            if thread.unread_count > 0 { unread += 1 }
+            rows.push(mail.ThreadSummary {
+                id: thread.id.clone(), subject: thread.subject.clone(), snippet: hit.excerpt.clone(),
+                senders: thread.senders.clone(), last_date: thread.last_date,
+                message_count: thread.message_count, unread_count: thread.unread_count,
+            })
+        }
+    }
+    if !app.state.query.is_empty() && app.online.get_view(account.path) is .Some(ids) {
+        let seen = Set.new<str>()
+        for thread in rows { let _ = seen.insert(thread.id.clone()) }
+        for id in ids {
+            if !seen.insert(id.clone()) { continue }
+            let key = id.clone()
+            if mail.thread_summary(db, key)? is .Some(thread) {
+                if thread.unread_count > 0 { unread += 1 }
+                rows.push(move thread)
+            }
+        }
+    }
+    (move rows, unread)
+}
+
+priv fn choose_row(mut app: App, row: u64) {
+    app.state.selected = row
+    if app.rows.get_view(row) is .Some(thread) {
+        app.state.selected_id = thread.id.clone()
+    } else {
+        app.state.selected_id = ""
+    }
+}
+
+priv fn mode(state: State) -> rune_mail.keymap.Mode {
+    if state.overlay == .Command || state.overlay == .Search { return .Command }
+    if state.pane == .Composer { return .Insert }
+    if state.visual_anchor.is_some() { return .Visual }
+    .Normal
+}
+
+priv fn context(state: State) -> rune_mail.keymap.Context {
+    match state.pane {
+        .Mailbox => .List,
+        .Reader => .Reader,
+        .Composer => .Composer,
+    }
+}
+
+priv fn dispatch(mut app: App, db: mail.Database, action: str, count: u32) -> Effect
+    needs { mail.Sqlite, Platform, std.sys.Clock, std.sys.Fs } fails { mail.Error } {
+    if action == "quit" || action == "quit_save" || action == "quit_without_saving" {
+        if action == "quit_save" {
+            if persist_composer(mut app, false)? { return .Quit }
+            return .None
+        }
+        if action == "quit" && app.state.pane == .Composer && (app.editor.dirty || app.edit_failed) {
+            app.state.overlay = .QuitDraft
+            return .None
+        }
+        return .Quit
+    }
+    if app.state.overlay == .Settings {
+        settings_action(mut app, action)
+        return .None
+    }
+    if action == "settings" {
+        open_settings(mut app)
+        return .None
+    }
+    if draft_recovery(mut app, action)? is .Some(effect) { return effect }
+    if action == "attachment_failed" {
+        app.state.notice = "Could not save attachment"
+        return .None
+    }
+    if app.state.pane == .Composer && action.starts_with("account") { return .None }
+    if action == "accounts" { app.state.intent = "" }
+    if action == "cancel" && app.state.overlay == .Accounts { app.state.intent = "" }
+    if app.live && !app.can_write && !app.unified && action == "compose" {
+        app.state.overlay = .Accounts
+        return .None
+    }
+    if account_action(mut app, action) is .Some(effect) { return effect }
+    if app.state.pane == .Composer && app.state.overlay == .None { return composer_action(mut app, action)? }
+    if action == "discard_draft_confirm" {
+        return composer_action(mut app, action)?
+    }
+    if action == "undo" && !app.send_id.is_empty() {
+        let writer = mail.open_writer(app.send_path)?
+        defer mail.close(move writer)
+        let now = now_ms()
+        let id = app.send_id.clone()
+        app.send_id = ""
+        let queued = mail.outbox(writer)?
+        if mail.cancel_send(writer, id, now, now)? {
+            for item in queued {
+                if item.id == id {
+                    app.draft_path = app.send_path.clone()
+                    app.state.intent = "undo_send"
+                    app.draft_id = item.draft.id.clone()
+                    return .Compose
+                }
+            }
+        }
+        app.state.notice = "The send undo period ended"
+        return .None
+    }
+    if app.state.pane != .Composer && mailbox_action(mut app, db, action, count)? is .Some(effect) { return effect }
+    if action.starts_with("preference/") {
+        preference_action(mut app, action)
+
+        return .None
+    }
+    if action == "save_search" && !app.state.query.is_empty() {
+        app.state.overlay = .SaveSearch
+        return .None
+    }
+    if action.starts_with("saved/") || action.starts_with("delete_saved/") {
+        let chunks = action.split("/")
+        if chunks.len() != 2 { return .None }
+        let index = std.num.parse_u64(chunks[1]) ?? app.saved.len()
+        if index >= app.saved.len() { return .None }
+        if chunks[0] == "delete_saved" {
+            let next: Vec<Vec<str>> = []
+            for i in 0..app.saved.len() {
+                if i != index { next.push(app.saved[i].clone()) }
+            }
+            let _ = write_saved(mut app, move next)
+            return .None
+        }
+        let query = app.saved[index][1].clone()
+        return submit_search(mut app.state, query)
+    }
+    if action == "snooze" && (app.state.scope == "INBOX" || app.state.scope == "SNOOZED") && app.state.query.is_empty() {
+        app.state.overlay = .Snooze
+        return .None
+    }
+    if action.starts_with("snooze/") && app.state.overlay == .Snooze {
+        if action == "snooze/view" { return select_scope(mut app.state, "SNOOZED") }
+        return snooze_action(mut app, action[7..action.len()].clone())
+    }
+    if action == "attachments" && app.state.pane == .Reader {
+        app.state.overlay = .Attachments
+        return .None
+    }
+    if action.starts_with("attachment/") && app.state.pane == .Reader {
+        return attachment_action(mut app, action)?
+    }
+    if action == "load_images" && app.state.pane == .Reader && app.live {
+        app.remote_images = true
+        return .None
+    }
+    if action == "link_hints" && app.state.pane == .Reader {
+        app.hint = ""
+        app.state.overlay = .Links
+        return .None
+    }
+    if action.starts_with("open_link/") && app.state.pane == .Reader {
+        let token = action[10..action.len()].clone()
+        for link in app.reader_links {
+            if link.token == token {
+                if link.url.starts_with("mailto:") {
+                    let url = link.url.clone()
+                    app.state.overlay = .None
+                    return compose_mailto(mut app, url)
+                }
+                if app.live { Platform.open_link(std.bytes.of_str(link.url), std.bytes.of_str(link.suspicious ?? "")) }
+                app.state.overlay = .None
+                break
+            }
+        }
+        return .None
+    }
+    if action == "toggle_message" {
+        if app.messages.get_view(app.state.message) is .Some(message) {
+            let id = message.id.clone()
+            if !app.state.expanded.remove(id) { let _ = app.state.expanded.insert(move id) }
+        }
+        return .None
+    }
+    if action == "expand_all" || action == "collapse_all" {
+        app.state.expanded.clear()
+        if action == "expand_all" {
+            for message in app.messages { let _ = app.state.expanded.insert(message.id.clone()) }
+        }
+        return .None
+    }
+    if app.unified && (action == "go_drafts" || action == "compose" || action == "go_label" || action == "label" || action == "move") {
+        app.state.overlay = .Accounts
+        app.state.notice = "Choose a mailbox"
+        app.state.intent = action.clone()
+        return .None
+    }
+    if action.starts_with("scope/") {
+        let scope = action[6..action.len()].clone()
+        return select_scope(mut app.state, scope)
+    }
+    if action.starts_with("label/") {
+        let id = action[6..action.len()].clone()
+        let intent = app.state.label_intent.clone()
+        app.state.overlay = .None
+        if intent == "label" || intent == "move" {
+            let kind = if intent == "move" { "move_to_label" } else { "add_label" }
+            return apply_action(mut app, db, kind, .Some(id), count)?
+        }
+        return select_scope(mut app.state, id)
+    }
+    update(mut app.state, action, count, app.rows.len(), app.messages.len())
+}
+
+priv fn feed(mut app: App, db: mail.Database, key: str, now_ms: u64, repeat: bool) -> Effect
+    needs { mail.Sqlite, Platform, std.sys.Clock, std.sys.Fs } fails { mail.Error } {
+    if repeat && app.state.pane == .Composer { return .None }
+    if key == "<D-q>" && !repeat { return dispatch(mut app, db, "quit", 1)? }
+    if app.state.overlay == .Settings {
+        settings_key(mut app, key, repeat)
+        return .None
+    }
+    if key == "<D-,>" {
+        if !repeat { open_settings(mut app) }
+        return .None
+    }
+    if app.state.pane == .Composer && app.state.overlay == .None {
+        return composer_key(mut app, key, now_ms)?
+    }
+    if key == "<Esc>" && app.state.overlay != .None {
+        if app.state.overlay == .Accounts { app.state.intent = "" }
+        app.keys.reset()
+        return cancel(mut app.state)
+    }
+    if app.state.overlay == .Links {
+        if key == "<BS>" && !app.hint.is_empty() {
+            app.hint = app.hint[0..app.hint.len() - 1].clone()
+        } else if key.len() == 1 && key.byte(0) >= 97 && key.byte(0) <= 122 {
+            app.hint.push(key)
+            let found = false
+            for i in 0..app.reader_links.len() {
+                let label = hint_label(i, app.reader_links.len())
+                if label == app.hint {
+                    return dispatch(mut app, db, "open_link/${app.reader_links[i].token}", 1)?
+                }
+                if label.starts_with(app.hint) { found = true }
+            }
+            if !found { app.hint = "" }
+        }
+        return .None
+    }
+    if app.state.overlay == .Help && (key == "q" || key == "?") { return cancel(mut app.state) }
+    if app.state.overlay != .None { return overlay_key(mut app, db, key, repeat)? }
+    let current_mode = mode(app.state)
+    let current_context = context(app.state)
+    let outcome = app.keys.feed_notation(current_mode, current_context, key, now_ms) ?? .Unbound
+    if outcome is .Action(action, count) {
+        if repeat {
+            match action {
+                .MoveDown | .MoveUp | .ScrollDown | .ScrollUp | .NextMessage | .PrevMessage |
+                .NextThread | .PrevThread | .HalfPageDown | .HalfPageUp | .PageDown | .PageUp => {},
+                _ => { return .None },
+            }
+        }
+        if app.state.pane == .Mailbox && app.state.visual_anchor.is_none() {
+            match action {
+                .MoveDown | .MoveUp | .Top | .Bottom | .PageDown | .PageUp | .HalfPageDown | .HalfPageUp => {
+                    app.navigation_only = true
+                    app.reveal_selection = true
+                    app.scroll_index = .None
+                },
+                _ => {},
+            }
+        }
+        return dispatch(mut app, db, action.name(), count)?
+    }
+    if outcome == .Unbound && key == "<Esc>" { return cancel(mut app.state) }
+    if app.state.pane == .Mailbox && app.state.visual_anchor.is_none() {
+        app.navigation_only = true
+    }
+    .None
+}
+
+priv fn input(mut app: App, db: mail.Database, text: str) -> Effect
+    needs { mail.Sqlite, Platform, std.sys.Clock, std.sys.Fs } fails { mail.Error } {
+    if app.state.overlay == .Settings {
+        if app.settings.view.focus == SETTINGS_SIGNATURE && !app.settings.view.owner.is_empty() {
+            app.settings.view.signature = text.clone()
+        }
+        return .None
+    }
+    if app.state.overlay == .Search { return submit_search(mut app.state, text) }
+    if app.state.overlay == .SaveSearch { return save_search(mut app, text) }
+    if app.state.overlay != .Command { return .None }
+    app.state.overlay = .None
+    let command = rune_mail.keymap.parse_command(text) catch {
+        rune_mail.keymap.KeymapError { message } => {
+            app.state.notice = message
+            return .None
+        },
+    }
+    match move command {
+        .Run(action) => dispatch(mut app, db, action.name(), 1)?,
+        .Quit => dispatch(mut app, db, "quit", 1)?,
+        .Label(name) => named_label(mut app, db, name, "add_label")?,
+        .Move(name) => named_label(mut app, db, name, "move_to_label")?,
+        .Search(query) => submit_search(mut app.state, query),
+        .SetKeymap(preset) => {
+            app.keys = rune_mail.keymap.Engine.new(preset)
+            app.preferences.preset = preset
+            .None
+        },
+    }
+}
+
+priv fn named_label(mut app: App, db: mail.Database, name: str, kind: str) -> Effect
+    needs { mail.Sqlite, std.sys.Clock, Platform } fails { mail.Error } {
+    let found = ""
+    for label in app.labels {
+        if label.name == name || label.id == name { found = label.id.clone() }
+    }
+    if found.is_empty() {
+        app.state.notice = "Unknown label"
+        return .None
+    }
+    apply_action(mut app, db, kind, .Some(found), 1)?
+}
+
+priv fn apply(mut app: App, db: mail.Database, effect: Effect) -> bool
+    needs { mail.Sqlite, Platform, std.sys.Clock } fails { mail.Error } {
+    match effect {
+        .Reload => {
+            refresh(mut app, db)?
+            app.messages.clear()
+        },
+        .Open | .OpenAdjacent => {
+            let index = app.state.selected
+            choose_row(mut app, index)
+            if app.state.scope == "DRAFT" && app.state.query.is_empty() {
+                app.state.pane = .Mailbox
+                if held_open(mut app) { return true }
+                app.state.intent = "edit"
+                open_composer(mut app)?
+                return true
+            }
+            app.reader = route(app, app.state.selected_id)
+            let own = mail.open(app.reader.path)?
+            defer mail.close(move own)
+            app.messages = mail.thread(own, app.reader.id)?
+            app.cids = reader_cids(own, app.messages)?
+            app.remote_images = app.live
+            if app.live {
+                Platform.cancel_fetches()
+                for message in app.messages {
+                    if !message.has_body { Platform.fetch_body(std.bytes.of_str(app.reader.path), std.bytes.of_str(message.id)) }
+                }
+            }
+            let count = app.messages.len()
+            app.state.expanded.clear()
+            for message in app.messages {
+                if message.labels.contains("UNREAD") {
+                    let _ = app.state.expanded.insert(message.id.clone())
+                }
+            }
+            if count > 0 {
+                app.state.message = count - 1
+                let _ = app.state.expanded.insert(app.messages[count - 1].id.clone())
+            }
+            if app.can_write && effect == .Open && app.rows.get_view(index) is .Some(row) && row.unread_count > 0 {
+                let ids = [app.reader.id.clone()]
+                let writer = mail.open_writer(app.reader.path)?
+                defer mail.close(move writer)
+                let result = mail.apply_action(writer, "read", ids, .None, now_ms())?
+                if !result.touched.is_empty() {
+                    if app.state.query.is_empty() && app.state.scope != "UNREAD" {
+                        app.rows[index].unread_count = 0
+                        if app.unread > 0 { app.unread -= 1 }
+                        for i in 0..app.messages.len() {
+                            app.messages[i].labels = app.messages[i].labels.filter { label => label != "UNREAD" }
+                        }
+                    } else { refresh(mut app, db)? }
+                }
+            }
+            app.keys.reset()
+        },
+        .Scroll(pixels) => { Platform.scroll(pixels) },
+        .Quit => { return false },
+        .Compose => { open_composer(mut app)? },
+        .None => {
+            let index = app.state.selected
+            choose_row(mut app, index)
+        },
+    }
+    true
+}
+
+priv fn element(mut elements: Vec<Element>, key: str, text: str) {
+    elements.push(Element { key: key.clone(), text: text.clone() })
+}
+
+priv fn overlay_name(overlay: Overlay) -> str {
+    match overlay {
+        .None => "",
+        .Search => "Search",
+        .Command => "Command Palette",
+        .Help => "Keyboard Shortcuts",
+        .Settings => "Settings",
+        .Accounts => "Accounts",
+        .Labels => "Labels",
+        .SavedSearches => "Saved Searches",
+        .SaveSearch => "Save Search",
+        .Snooze => "Snooze",
+        .DiscardDraft => "Discard Draft",
+        .Links => "Links",
+        .Attachments => "Attachments",
+        .Recovery => "Draft Recovery",
+        .QuitDraft => "Save Draft Before Quitting?",
+        .SignOut => "Sign Out",
+    }
+}
+
+priv fn view(mut app: App, full: bool) -> View needs { std.sys.Clock, rune_mail.html.Parser } {
+    let s = app.state
+    let current_mode = if s.overlay == .Links { rune_mail.keymap.Mode.Hint } else if s.pane == .Composer && app.draft_normal { rune_mail.keymap.Mode.Normal } else { mode(s) }
+    let mode_text = match current_mode {
+        .Normal => "NORMAL", .Visual => "VISUAL", .Insert => "INSERT", .Command => "COMMAND", .Hint => "HINT",
+    }
+    let total = app.rows.len()
+    let selected_position = if total > 0 { s.selected + 1 } else { 0 }
+    let position = "$selected_position/$total"
+    let scope = scope_title(s.scope)
+    let title = if s.query.is_empty() { scope.clone() } else { "Local search" }
+    let now = civil_time(std.sys.Clock.wall().ns / 1000000)
+    let elements: Vec<Element> = []
+    let rows: Vec<ViewRow> = []
+    let controls: Vec<ViewControl> = []
+    let document = ""
+    let pane = "mailbox"
+    let notice = s.notice.clone()
+    if s.pane == .Reader {
+        pane = "reader"
+        if app.rows.get_view(s.selected) is .Some(thread) { title = thread.subject.clone() }
+        element(mut elements, "reader-subject", title)
+        let messages = app.messages.len()
+        let suffix = if messages == 1 { "" } else { "s" }
+        element(mut elements, "reader-count", "$messages message$suffix")
+        let input: Vec<rune_mail.html.MessageInput> = []
+        for index in 0..messages {
+            let message = app.messages[index]
+            let expanded = s.expanded.contains(message.id)
+            let body: rune_mail.html.Body = if message.has_body {
+                .Ready { text: message.text.clone(), html: message.html.clone() }
+            } else { .Pending }
+            input.push(rune_mail.html.MessageInput {
+                id: message.id.clone(), from: message.from_addr.clone(), to: message.to_addr.clone(),
+                cc: message.cc_addr.clone(), date: message.date_header.clone(), snippet: message.snippet.clone(),
+                body, unread: message.labels.contains("UNREAD"), expanded: .Some(expanded),
+                attachment_names: message.attachment_names.clone(), cids: app.cids.lookup(message.id) ?? [],
+            })
+            if expanded { element(mut elements, "message-${message.id}", message.text ?? message.snippet) }
+        }
+        let doc = rune_mail.html.ThreadDoc.build(title, input, rune_mail.html.RenderOptions { dark: s.dark, remote_images: app.remote_images })
+        document = doc.html
+        app.reader_links = doc.links
+
+    } else {
+        element(mut elements, "mailbox-title", title)
+        if !s.query.is_empty() { element(mut elements, "search-query", s.query) }
+        if total == 0 && notice.is_empty() {
+            notice = if s.query.is_empty() { "No messages in $scope" } else { "No local results" }
+            element(mut elements, "list-state", notice)
+        }
+        let visible = std.num.min(app.scroll_index ?? s.selected, if total == 0 { 0 } else { total - 1 })
+        let (start, end): (u64, u64) = if full { (0, total) } else { mailbox_window(visible, total, app.visible_rows + 8) }
+        for index in start..end {
+            let thread = app.rows[index]
+            let marked = s.marked.contains(thread.id)
+            let in_visual = if s.visual_anchor is .Some(anchor) {
+                index >= std.num.min(anchor, s.selected) && index <= std.num.max(anchor, s.selected)
+            } else { false }
+            let sender = if thread.message_count > 1 { "${thread.senders} (${thread.message_count})" } else { thread.senders.clone() }
+            if full {
+                element(mut elements, thread.id, thread.subject)
+                if marked || in_visual {
+                    element(mut elements, "rowmark-${thread.id}", if marked { "✓" } else { "▶" })
+                }
+            }
+            let date = civil_time(thread.last_date)
+            let heading = app.sections.lookup(index) ?? ""
+            let (initials, avatar_top, avatar_bottom) = avatar(thread.senders)
+            rows.push(ViewRow {
+                owner: if app.unified { route(app, thread.id).owner.clone() } else { "" },
+                id: thread.id.clone(), sender, subject: thread.subject.clone(), snippet: thread.snippet.clone(),
+                unread: thread.unread_count > 0, marked, in_visual, index,
+                sections: app.section_count[index], date: relative_date(date, now), section: heading, initials, avatar_top, avatar_bottom,
+            })
+        }
+    }
+    let overlay = overlay_name(s.overlay)
+    overlay_contents(app, mut controls, mut elements)
+    let form: Option<Form> = .None
+    if s.pane == .Composer {
+        pane = "composer"
+        title = "Compose"
+        form = .Some(composer_view(app))
+        element(mut elements, "compose-title", "Compose")
+    }
+    let sync = if app.worker == "login" || app.worker == "add" { "Signing in" } else if app.worker == "sync" { "Syncing" } else { "Offline" }
+    let status = "${app.unread} unread · $sync"
+    element(mut elements, "status-mode", mode_text)
+    element(mut elements, "status-pos", position)
+    element(mut elements, "status-mailbox", scope)
+    element(mut elements, "status-notice", notice)
+    View {
+        pane, title, overlay, mode: mode_text, pending: app.keys.pending_text(), status,
+        total, section_total: app.sections.len(), position, notice, dark: s.dark, compact: s.compact, selection: s.selected, rows, elements, document,
+        reveal_selection: app.reveal_selection, restore_list_offset: app.restore_list_offset,
+        controls, overlay_selection: app.overlay_selection, form,
+        initials: if s.overlay == .Settings { app.settings.view.initials } else { app.preferences.initials },
+        accent: if s.overlay == .Settings { app.settings.view.accent.clone() } else { app.preferences.accent.clone() },
+        settings: if s.overlay == .Settings { .Some(app.settings.view.clone()) } else { .None },
+        owner: if s.pane == .Reader { app.reader.owner.clone() } else if s.pane == .Composer { app.draft_owner.clone() }
+            else if app.unified { "All accounts" } else { app.account.clone() },
+        message_index: s.message, live: app.live, remote_images: app.remote_images,
+    }
+}
+
+priv fn overlay_contents(app: App, mut controls: Vec<ViewControl>, mut elements: Vec<Element>) {
+    let s = app.state
+    if s.overlay == .Help {
+        let bindings = app.keys.bindings(mode(s), context(s))
+        for i in 0..bindings.len() {
+            let binding = bindings[i]
+            let notation = rune_mail.keymap.format_sequence(binding.keys)
+            element(mut elements, "overlay-$i", "$notation   ${binding.action.name()}")
+        }
+    } else if s.overlay == .Accounts {
+        if !app.account.is_empty() { element(mut elements, "overlay-account", app.account) }
+        if app.live || !app.accounts.is_empty() {
+            if app.accounts.len() > 1 && app.pending_mailto.is_empty() {
+                controls.push(ViewControl { action: "account/all", title: if app.unified { "All accounts ✓" } else { "All accounts" } })
+            }
+            for i in 0..app.accounts.len() {
+                let account = app.accounts[i]
+                if !app.pending_mailto.is_empty() && account.signed_out { continue }
+                let suffix = if account.signed_out { " · Signed out" } else if !app.unified && account.path == app.path { " ✓" } else { "" }
+                controls.push(ViewControl { action: "account/$i", title: "${account.owner}$suffix" })
+            }
+            if app.live && app.pending_mailto.is_empty() && !app.account.is_empty() { controls.push(ViewControl { action: "account_add", title: "Add Gmail account" }) }
+            if app.live && app.pending_mailto.is_empty() {
+                controls.push(ViewControl { action: "account_login", title: if app.account.is_empty() { "Sign In" } else { "Reconnect" } })
+                if !app.account.is_empty() && app.can_write { controls.push(ViewControl { action: "account_logout", title: "Sign Out" }) }
+            }
+        }
+    } else if s.overlay == .Labels {
+        if app.label_filtering { element(mut elements, "overlay-filter", "Filter · ${app.label_filter}") }
+        for label in app.labels {
+            if !std.text.lower(label.name).contains(std.text.lower(app.label_filter)) { continue }
+            controls.push(ViewControl { action: "label/${label.id}", title: label.name.clone() })
+        }
+    } else if s.overlay == .Recovery {
+        recovery_controls(mut controls, mut elements, app)
+    } else if s.overlay == .SavedSearches {
+        for i in 0..app.saved.len() {
+            controls.push(ViewControl { action: "saved/$i", title: app.saved[i][0].clone(), secondary: "delete_saved/$i" })
+        }
+    } else if s.overlay == .Snooze {
+        if s.scope == "INBOX" && !s.selected_id.is_empty() {
+            controls.push(ViewControl { action: "snooze/hour", title: "1  In one hour" })
+            controls.push(ViewControl { action: "snooze/tomorrow", title: "2  Tomorrow at 09:00" })
+            controls.push(ViewControl { action: "snooze/week", title: "3  Next week" })
+        }
+        if s.scope == "INBOX" {
+            controls.push(ViewControl { action: "snooze/view", title: "View Snoozed" })
+        } else if !s.selected_id.is_empty() {
+            controls.push(ViewControl { action: "snooze/remove", title: "Cancel snooze" })
+        }
+    }
+    if s.overlay == .Links {
+        for i in 0..app.reader_links.len() {
+            let link = app.reader_links[i]
+            let label = hint_label(i, app.reader_links.len())
+            if label.starts_with(app.hint) {
+                controls.push(ViewControl { action: "open_link/${link.token}", title: "$label   ${link.url}" })
+            }
+        }
+    }
+    if s.overlay == .Attachments {
+        for i in 0..app.messages.len() {
+            let message = app.messages[i]
+            for j in 0..message.attachment_names.len() {
+                controls.push(ViewControl {
+                    action: "attachment/preview/$i/$j", title: message.attachment_names[j].clone(),
+                    secondary: "attachment/save/$i/$j",
+                })
+            }
+        }
+        if controls.is_empty() { element(mut elements, "overlay-empty", "No cached attachments in this thread") }
+    }
+    if s.overlay == .QuitDraft {
+        controls.push(ViewControl { action: "quit_save", title: "Save Draft and Quit" })
+        controls.push(ViewControl { action: "quit_without_saving", title: "Quit Without Saving" })
+    }
+    if s.overlay == .SignOut {
+        controls.push(ViewControl { action: "account_logout_confirm", title: "Sign Out and Keep Cache" })
+    }
+    if s.overlay == .DiscardDraft {
+        controls.push(ViewControl { action: "discard_draft_confirm", title: "Discard this draft" })
+    }
+}
+
+priv fn overlay_key(mut app: App, db: mail.Database, key: str, repeat: bool) -> Effect
+    needs { mail.Sqlite, Platform, std.sys.Clock, std.sys.Fs } fails { mail.Error } {
+    if app.state.overlay == .Labels {
+        if key == "/" {
+            app.label_filtering = true
+            return .None
+        }
+        if app.label_filtering && key == "<BS>" && !app.label_filter.is_empty() {
+            let end = app.label_filter.floor_char_boundary(app.label_filter.len() - 1)
+            app.label_filter = app.label_filter[0..end].clone()
+            app.overlay_selection = .None
+            return .None
+        }
+        if app.label_filtering && !key.is_empty() && (!key.starts_with("<") || key == "<Space>") {
+            if app.label_filter.len() < 128 { app.label_filter.push(if key == "<Space>" { " " } else { key.clone() }) }
+            app.overlay_selection = .None
+            return .None
+        }
+    }
+    let controls: Vec<ViewControl> = []
+    let elements: Vec<Element> = []
+    overlay_contents(app, mut controls, mut elements)
+    if controls.is_empty() { return .None }
+    if app.state.overlay == .Snooze {
+        let index = app.overlay_selection ?? 0
+        app.overlay_selection = .Some(snooze_selection(index, controls.len(), key))
+        if !repeat {
+            let activate: Option<u64> = match key {
+                "<CR>" => .Some(index),
+                "1" if controls.len() == 4 => .Some(0),
+                "2" if controls.len() == 4 => .Some(1),
+                "3" if controls.len() == 4 => .Some(2),
+                _ => .None,
+            }
+            if activate is .Some(i) && controls.get_view(i) is .Some(control) {
+                let action = control.action.clone()
+                return dispatch(mut app, db, action, 1)?
+            }
+        }
+        return .None
+    }
+    app.overlay_selection = overlay_move(app.overlay_selection, controls.len(), key)
+    if !repeat && key == "<CR>" && app.overlay_selection is .Some(index) && controls.get_view(index) is .Some(control) {
+        let action = control.action.clone()
+        return dispatch(mut app, db, action, 1)?
+    }
+    .None
+}
+
+priv fn snooze_selection(index: u64, count: u64, key: str) -> u64 {
+    match key {
+        "j" | "<Down>" | "<Tab>" => (index + 1) % count,
+        "k" | "<Up>" | "<S-Tab>" => (index + count - 1) % count,
+        _ => index,
+    }
+}
+
+test "snooze picker wraps from the default to View Snoozed and back" {
+    assert snooze_selection(0, 4, "k") == 3
+    assert snooze_selection(3, 4, "<Tab>") == 0
+    assert snooze_selection(0, 1, "<Down>") == 0
+}
+
+priv fn overlay_move(selected: Option<u64>, count: u64, key: str) -> Option<u64> {
+    if count == 0 { return .None }
+    if key == "j" || key == "<Down>" || key == "<Tab>" {
+        return .Some(if selected is .Some(i) { std.num.min(i + 1, count - 1) } else { 0 })
+    }
+    if key == "k" || key == "<Up>" || key == "<S-Tab>" {
+        return .Some(if selected is .Some(i) { std.num.min(i - std.num.min(i, 1), count - 1) } else { count - 1 })
+    }
+    selected
+}
+
+test "overlay confirmation starts unselected and arrow navigation clamps" {
+    assert overlay_move(.None, 2, "<CR>").is_none()
+    assert overlay_move(.None, 2, "j") == .Some(0)
+    assert overlay_move(.Some(1), 2, "<Down>") == .Some(1)
+    assert overlay_move(.Some(0), 2, "k") == .Some(0)
+}
+
+priv fn render(mut app: App) -> bool needs { Platform, std.sys.Clock, rune_mail.html.Parser } {
+    let height: u64 = if app.state.compact { 50 } else { 64 }
+    app.visible_rows = Platform.viewport_height() / height + 1
+    let model = view(mut app, false)
+    Platform.present(std.bytes.of_str(std.json.encode(model))) == 0
+}
+
+priv fn render_navigation(mut app: App) -> bool needs { Platform, std.sys.Clock, rune_mail.html.Parser } {
+    if app.navigation_only && Platform.select_row(app.state.selected, app.reveal_selection, std.bytes.of_str(app.keys.pending_text()), std.bytes.of_str(app.state.notice)) {
+        app.navigation_patches += 1
+        return true
+    }
+    render(mut app)
+}
+
+@derive(std.Json)
+priv struct Event {
+    kind: i32
+    text: str
+}
+
+priv struct Launch {
+    path: str = ""
+    settings: str = ""
+    keys: str = ""
+    tree: str = ""
+    script: str = ""
+    fixture: bool = false
+    bench: bool = false
+    fixture_accounts: bool = false
+    mailto: str = ""
+    script_index: u64 = 0
+    live: bool = false
+    writes: bool = false
+    primary: str = ""
+    accounts: Vec<Account> = []
+    unified: bool = false
+    intent: str = ""
+}
+
+priv fn process(mut app: App, db: mail.Database, kind: i32, text: str, now: u64) -> Effect
+    needs { mail.Sqlite, Platform, std.sys.Clock, std.sys.Fs } fails { mail.Error } {
+    app.navigation_only = false
+    app.reveal_selection = false
+    app.restore_list_offset = false
+    let overlay = app.state.overlay
+    let effect = process_event(mut app, db, kind, text, now)?
+    if overlay != app.state.overlay {
+        if overlay == .Accounts { app.pending_mailto = "" }
+        app.overlay_selection = if app.state.overlay == .Snooze { .Some(0) } else { .None }
+        app.label_filtering = false
+        app.label_filter = ""
+    }
+    effect
+}
+
+priv fn process_event(mut app: App, db: mail.Database, kind: i32, text: str, now: u64) -> Effect
+    needs { mail.Sqlite, Platform, std.sys.Clock, std.sys.Fs } fails { mail.Error } {
+    if kind == 1 || kind == 10 { return feed(mut app, db, text, now, kind == 10)? }
+    if kind == 2 && app.state.overlay != .Settings {
+        let total = app.rows.len()
+        for i in 0..total {
+            if app.rows[i].id == text { return open_row(mut app.state, i, total) }
+        }
+    }
+    if kind == 3 { return input(mut app, db, text)? }
+    if kind == 4 { return dispatch(mut app, db, text, 1)? }
+    if kind == 7 || kind == 8 { composer_change(mut app, text, kind == 7) }
+    if kind == 12 { return search_result(mut app, text) }
+    if kind == 13 {
+        let offset = std.num.parse_u64(text) ?? return .None
+        let height: u64 = if app.state.compact { 50 } else { 64 }
+        app.scroll_index = .Some(row_at_offset(app.section_count, height, offset))
+    }
+    if kind == 11 {
+        app.edit_failed = true
+        app.state.notice = "Draft edit could not be processed"
+    }
+    if kind == 9 && !app.headless { attachments(mut app, text) }
+    .None
+}
+
+priv fn mail_error(err: mail.Error) -> str {
+    match err {
+        .Sqlite { code } => "SQLite $code",
+        .InvalidPath => "Invalid path",
+        .InvalidData => "Invalid data",
+        .WriterLock => "Mailbox busy",
+        .DraftHeld => "Draft already queued",
+        .InvalidAction => "Invalid action",
+        .SchemaTooNew { found } => "Unsupported schema $found",
+    }
+}
+
+priv fn run(db: mail.Database, mut options: Launch) -> u8
+    needs { mail.Sqlite, Platform, std.sys.Stdio, std.sys.Clock, std.sys.Fs, rune_mail.html.Parser } fails { mail.Error } {
+    let source = private_read(options.settings, 65536) ?? ""
+    let app = App {
+        state: State {}, keys: configure_keys(options.keys), path: options.path.clone(),
+        headless: !options.tree.is_empty(), can_write: options.writes, preferences: preferences(options.settings, source),
+        primary: options.primary.clone(), live: options.live, unified: options.unified, accounts: options.accounts.clone(),
+    }
+    app.preferences.keys_path = options.keys.clone()
+    app.preferences.preset = app.keys.preset()
+    app.account = mail.account(db)? ?? ""
+    if app.live && !app.account.is_empty() { app.can_write = true }
+    for item in app.accounts {
+        if item.path == app.path && item.signed_out && !app.unified {
+            app.can_write = false
+            app.state.overlay = .Accounts
+        }
+    }
+    if app.live && app.account.is_empty() && !app.unified { app.state.overlay = .Accounts }
+    if app.live && app.unified {
+        let connected = false
+        for item in app.accounts {
+            if !item.signed_out { connected = true }
+        }
+        if !connected {
+            app.can_write = false
+            app.state.overlay = .Accounts
+        }
+    }
+    app.labels = mail.labels(db)?
+    prefs_apply(mut app)
+    sidecars(mut app)
+    refresh(mut app, db)?
+    if options.bench { return benchmark(mut app, db)? }
+    if !options.intent.is_empty() {
+        let intent = options.intent.clone()
+        options.intent = ""
+        let effect = dispatch(mut app, db, intent, 1)?
+        let _ = apply(mut app, db, effect)?
+    }
+    if !options.mailto.is_empty() {
+        let url = options.mailto.clone()
+        options.mailto = ""
+        let _ = compose_mailto(mut app, url)
+    }
+    if !options.tree.is_empty() {
+        let raw = private_read(options.script, 1048576) catch {
+            FileError { .. } => {
+                std.sys.Stdio.eprintln("Could not read the fixture script")
+                return 2
+            },
+        }
+        let events: Vec<Event> = if raw.is_empty() { [] } else {
+            std.json.decode<Vec<Event>>(raw) catch {
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("Invalid fixture script")
+                    return 2
+                },
+            }
+        }
+        for i in options.script_index..events.len() {
+            let event = events[i]
+            options.script_index = i + 1
+            let effect = process(mut app, db, event.kind, event.text, i + 1)?
+            if !apply(mut app, db, effect)? {
+                if !app.switch_path.is_empty() {
+                    options.path = app.switch_path.clone()
+                    options.unified = app.switch_unified
+                    options.intent = app.state.intent.clone()
+                    if !app.switch_unified { options.mailto = app.pending_mailto.clone() }
+                    return 3
+                }
+                break
+            }
+        }
+        if Platform.write_tree(std.bytes.of_str(options.tree), std.bytes.of_str(std.json.encode(view(mut app, true)))) != 0 {
+            std.sys.Stdio.eprintln("Specify a new tree output inside a temporary directory")
+            return 2
+        }
+        return 0
+    }
+    if Platform.open_window() != 0 { return 1 }
+    defer Platform.stop_worker()
+    defer Platform.cancel_fetches()
+    if app.live {
+        Platform.notification_settings(app.preferences.notifications, false)
+        start_sync(mut app)?
+    }
+    if !render(mut app) { return 1 }
+    let version = mail.data_version(db)?
+    let checked: u64 = 0
+    loop {
+        let (kind, text) = next_event()
+        let now = std.perf.now_ns() / 1000000
+        if kind == -1 { return 0 }
+        if kind == 0 {
+            let changed = app.keys.tick(now).is_some()
+            if app.live && now > checked + 500 {
+                checked = now
+                let latest = mail.data_version(db) ?? version
+                if latest != version || (app.unified && secondary_changed(app)) {
+
+                    version = latest
+                    app.labels = mail.labels(db) ?? app.labels.clone()
+                    poll_arrivals(mut app)
+                    refresh(mut app, db) catch {
+                        err => { app.state.notice = "Could not reload mailbox (${mail_error(err)})" },
+                    }
+                    if app.state.pane == .Reader {
+                        let own = mail.open(app.reader.path)?
+                        defer mail.close(move own)
+                        app.messages = mail.thread(own, app.reader.id) ?? app.messages.clone()
+                        app.cids = reader_cids(own, app.messages) ?? app.cids.clone()
+                    }
+                    changed = true
+                }
+            }
+            if app.next_wake > 0 && app.next_wake <= now_ms() {
+                refresh(mut app, db)?
+                changed = true
+            }
+            if app.state.pane == .Composer && app.can_write && app.editor.dirty && app.draft_changed > 0
+                && app.draft_changed + 900 <= now_ms() {
+                let _ = persist_composer(mut app, false) catch {
+                    err => {
+                        app.draft_changed = now_ms()
+                        app.state.notice = "Could not save draft (${mail_error(err)})"
+                        false
+                    },
+                }
+                changed = true
+            }
+            if changed && !render(mut app) { return 1 }
+            continue
+        }
+        let prior_query = app.state.query.clone()
+        let prior_selection = app.state.selected
+        let effect = process(mut app, db, kind, text, now) catch {
+            err => {
+                app.state.notice = "Could not update mailbox (${mail_error(err)})"
+                .None
+            },
+        }
+        if prior_query != app.state.query { search_online(mut app) }
+        if prior_selection != app.state.selected || effect == .Reload || effect == .Open || effect == .OpenAdjacent {
+            app.scroll_index = .None
+        }
+        let keep_running = apply(mut app, db, effect) catch {
+            err => {
+                app.state.notice = "Could not read mailbox (${mail_error(err)})"
+                true
+            },
+        }
+        if !keep_running {
+            if !app.switch_path.is_empty() {
+                options.path = app.switch_path.clone()
+                options.unified = app.switch_unified
+                options.accounts = app.accounts.clone()
+                options.intent = app.state.intent.clone()
+                if !app.switch_unified { options.mailto = app.pending_mailto.clone() }
+                return 3
+            }
+            return 0
+        }
+        if !(effect is .Scroll(_)) && !render_navigation(mut app) { return 1 }
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage: rune-mail --live [--db PATH] | --fixture ABSOLUTE_TEMP_DB [--fixture-writes] [--tree NEW_TEMP_OUTPUT [--script TEMP_JSON]]")
+    2
+}
+
+priv fn start(args: [str]) -> u8 needs { Platform, mail.Sqlite, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, rune_mail.html.Parser } fails { mail.Error } {
+    if args.is_empty() || (args.len == 2 && args[0] == "--demo-tree" && !args[1].is_empty()) {
+        let bytes = Vec.filled<u8>(1024, 0)
+        let size = Platform.demo_path(mut bytes.items.slice_mut(0, 1024))
+        if size <= 0 { return usage() }
+        defer Platform.demo_cleanup()
+        let path = std.text.from_utf8_slice(bytes.view_of()[0..size.to_u64()]) ?? ""
+        if !fixture_allowed(path) { return usage() }
+        let settings = "${path}.settings.toml"
+        let tree = if args.is_empty() { "" } else { args[1].clone() }
+        let options = Launch { path, settings, tree, fixture: true, writes: true }
+        let db = mail.open(options.path)?
+        defer mail.close(move db)
+        return run(db, mut options)?
+    }
+    let options = Launch {}
+    let i: u64 = 0
+    while i < args.len() {
+        let key = args[i]
+        if key == "--live" && !options.live {
+            options.live = true
+            i += 1
+            continue
+        }
+        if key == "--fixture-accounts" && !options.fixture_accounts {
+            options.fixture_accounts = true
+            i += 1
+            continue
+        }
+        if key == "--fixture-writes" && !options.writes {
+            options.writes = true
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() { return usage() }
+        let value = args[i + 1]
+        if value.is_empty() || value.starts_with("--") { return usage() }
+        match key {
+            "--bench-navigation" if options.path.is_empty() => {
+                options.path = value.clone()
+                options.fixture = true
+                options.bench = true
+            },
+            "--fixture" if options.path.is_empty() => {
+                options.path = value.clone()
+                options.fixture = true
+            },
+            "--db" if options.path.is_empty() => { options.path = value.clone() },
+            "--tree" if options.tree.is_empty() => { options.tree = value.clone() },
+            "--mailto" if options.mailto.is_empty() => { options.mailto = value.clone() },
+            "--script" if options.script.is_empty() => { options.script = value.clone() },
+            _ => { return usage() },
+        }
+        i += 2
+    }
+    if options.fixture == options.live { return usage() }
+    if options.bench && (!mail.offline() || options.writes || options.fixture_accounts ||
+        !options.tree.is_empty() || !options.script.is_empty() || !options.mailto.is_empty()) { return usage() }
+    options.settings = std.sys.Env.var("RUNE_MAIL_SETTINGS") ?? ""
+    options.keys = std.sys.Env.var("RUNE_MAIL_KEYS") ?? ""
+    if options.fixture {
+        if !fixture_allowed(options.path) { return usage() }
+        if options.fixture_accounts {
+            options.primary = options.path.clone()
+            options.accounts = catalog(options.path, true)
+            for item in options.accounts {
+                if !fixture_allowed(item.path) { return usage() }
+            }
+            options.unified = options.accounts.len() > 1
+        }
+        if !options.script.is_empty() && (options.tree.is_empty() || !fixture_allowed(options.script)) { return usage() }
+        if !options.settings.is_empty() && !temporary_config(options.settings) { return usage() }
+        if !options.keys.is_empty() && !temporary_config(options.keys) { return usage() }
+    } else {
+        if !options.tree.is_empty() || !options.script.is_empty() || options.writes || options.fixture_accounts || mail.offline() { return usage() }
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { return usage() }
+        if options.path.is_empty() {
+            options.path = std.sys.Env.var("RUNE_MAIL_DB") ?? "$home/Library/Application Support/rune-mail/mail.db"
+        }
+        if !options.path.starts_with("/") { return usage() }
+        if options.settings.is_empty() { options.settings = "$home/.config/rune-mail/settings.toml" }
+        if options.keys.is_empty() { options.keys = "$home/.config/rune-mail/keys.toml" }
+        let folder = std.path.parent(options.path) ?? ""
+        if folder.is_empty() { return usage() }
+        std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { .. } => { return 1 } }
+        let config_folder = std.path.parent(options.settings) ?? ""
+        if !config_folder.is_empty() {
+            std.sys.Fs.make_dir_all(config_folder) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Could not create the settings directory") },
+            }
+        }
+        options.primary = options.path.clone()
+        options.accounts = catalog(options.primary, false)
+        options.unified = options.accounts.len() > 1
+        let first = true
+        for account in options.accounts {
+            if !account.signed_out && first {
+                options.path = account.path.clone()
+                first = false
+            }
+        }
+        let active = private_read("${options.primary}.accounts/active", 65536) ?? ""
+        for account in options.accounts {
+            if account.owner == active && !account.signed_out { options.path = account.path.clone() }
+        }
+    }
+    loop {
+        if options.live || options.writes {
+            let initializer = mail.open_writer(options.path)?
+            mail.close(move initializer)
+        }
+        let db = mail.open(options.path)?
+        let result = run(db, mut options) catch {
+            err => {
+                mail.close(move db)
+                fail err
+            },
+        }
+        mail.close(move db)
+        if result != 3 { return result }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    provide { Platform, mail.Sqlite, rune_mail.html.Parser } {
+        start(std.os.args()) catch {
+            mail.Error.Sqlite { code } => {
+                std.sys.Stdio.eprintln("Could not open the mailbox (SQLite $code)")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("Could not open the mailbox")
+                1
+            },
+        }
+    }
+}

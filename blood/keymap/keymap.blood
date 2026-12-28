@@ -1,0 +1,217 @@
+namespace rune_mail.keymap
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct KeyContext {
+    priv mode: Mode
+    priv context: Context
+}
+
+priv struct Entry {
+    priv mode: Mode
+    priv scope: Scope
+    priv keys: Vec<Key>
+    priv action: Option<Action>
+    priv section: str
+}
+
+priv struct Overlay {
+    priv counts: Option<bool>
+    priv timeout_ms: Option<u64>
+    priv entries: Vec<Entry>
+}
+
+pub fn Overlay.empty() -> Overlay {
+    Overlay { counts: .None, timeout_ms: .None, entries: [] }
+}
+
+priv fn add_builtin(mut overlay: Overlay, mode: Mode, scope: Scope, notation: str, action: Action) {
+    let keys = parse_sequence(notation) catch {
+        KeymapError { .. } => {
+            assert false
+            return
+        }
+    }
+    overlay.entries.push(Entry { mode, scope, keys, action: .Some(action), section: "" })
+}
+
+pub struct Config {
+    pub preset: Option<Preset>
+    priv shared: Overlay
+    priv vim: Overlay
+    priv gmail: Overlay
+}
+
+pub fn Config.empty() -> Config {
+    Config { preset: .None, shared: Overlay.empty(), vim: Overlay.empty(), gmail: Overlay.empty() }
+}
+
+pub struct Binding {
+    pub keys: Vec<Key>
+    pub action: Action
+}
+
+priv struct Bindings {
+    priv exact: Map<str, Action>
+    priv prefixes: Set<str>
+    priv ordered: Vec<Binding>
+}
+
+pub struct Keymap {
+    pub preset: Preset
+    pub counts: bool
+    pub timeout_ms: u64
+    priv bindings: Map<KeyContext, Bindings>
+    priv layers: Overlay
+}
+
+priv fn starts(sequence: [Key], prefix: [Key]) -> bool {
+    if sequence.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if sequence[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn compare_keys(a: [Key], b: [Key]) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn binding_error(section: str, notation: str, reason: str) -> KeymapError {
+    KeymapError { message: "[$section] key \"$notation\": $reason" }
+}
+
+priv fn same_slot(a: Entry, b: Entry) -> bool {
+    a.mode == b.mode && a.scope == b.scope && compare_keys(a.keys, b.keys) == .Equal
+}
+
+priv fn apply_layer(mut entries: Vec<Entry>, layer: Overlay) {
+    for entry in layer.entries {
+        // Keep application order to identify the layer that introduced a conflict.
+        let i: u64 = 0
+        while i < entries.len() {
+            if same_slot(entries[i], entry) {
+                let _removed = entries.remove(i) catch {
+                    NotFound { .. } => {
+                        assert false
+                        return
+                    }
+                }
+                break
+            }
+            i += 1
+        }
+        entries.push(entry.clone())
+    }
+}
+
+priv fn collect_effective(entries: [Entry], mode: Mode, context: Context) -> Vec<u64> {
+    let effective: Vec<u64> = []
+    for i in 0..entries.len() {
+        let priority = scope_priority(entries[i].scope, context)
+        if entries[i].mode != mode || priority == 0 { continue }
+        let shadowed = for j in 0..entries.len() {
+            if entries[j].mode == mode && scope_priority(entries[j].scope, context) > priority &&
+                compare_keys(entries[i].keys, entries[j].keys) == .Equal {
+                break true
+            }
+        } else { false }
+        if !shadowed && entries[i].action.is_some() { effective.push(i) }
+    }
+    effective.sort_by { a, b => compare_keys(entries[a].keys, entries[b].keys) }
+    effective
+}
+
+priv fn compile_bindings(entries: [Entry], mode: Mode, context: Context) -> Bindings fails { KeymapError } {
+    let effective = collect_effective(entries, mode, context)
+    let bindings = Bindings { exact: Map.new(), prefixes: Set.new(), ordered: [] }
+    for i in 0..effective.len() {
+        let index = effective[i]
+        let sequence = entries[index].keys
+        if !mode.passthrough() && i + 1 < effective.len() {
+            let neighbor = effective[i + 1]
+            let longer = entries[neighbor].keys
+            if starts(longer, sequence) {
+                let source = entries[std.num.max(index, neighbor)].section
+                let notation = format_sequence(longer)
+                fail binding_error(source, format_sequence(sequence),
+                    "is bound but is also a prefix of \"$notation\"; a binding may not be a prefix of another (unbind one with \"none\")")
+            }
+        }
+        let .Some(action) = entries[index].action else { continue }
+        let text = ""
+        for j in 0..sequence.len() {
+            text.push(sequence[j].notation())
+            if j + 1 < sequence.len() { bindings.prefixes.insert(text.clone()) }
+        }
+        bindings.exact.insert(move text, action)
+        bindings.ordered.push(Binding { keys: sequence.clone(), action })
+    }
+    bindings
+}
+
+pub fn Keymap.build(preset: Preset, config: Config) -> Keymap fails { KeymapError } {
+    let builtin = if preset == .Vim { vim_overlay() } else { gmail_overlay() }
+    build_from_layers(preset, builtin, config)?
+}
+
+priv fn build_from_layers(preset: Preset, builtin: Overlay, config: Config) -> Keymap fails { KeymapError } {
+    let overlay = if preset == .Vim { config.vim } else { config.gmail }
+    let counts = overlay.counts ?? (config.shared.counts ?? (builtin.counts ?? false))
+    let timeout_ms = overlay.timeout_ms ?? (config.shared.timeout_ms ?? (builtin.timeout_ms ?? 1000))
+    let entries: Vec<Entry> = []
+    apply_layer(mut entries, builtin)
+    apply_layer(mut entries, config.shared)
+    apply_layer(mut entries, overlay)
+    if counts {
+        for entry in entries {
+            if !entry.mode.passthrough() && entry.action.is_some() {
+                if entry.keys[0].digit() is .Some(digit) {
+                    if digit > 0 {
+                        fail binding_error(entry.section, format_sequence(entry.keys),
+                            "digits 1-9 start a count while counts are enabled; disable counts or bind another key")
+                    }
+                }
+            }
+        }
+    }
+    let compiled: Map<KeyContext, Bindings> = Map.new()
+    for mode in ([Mode.Normal, .Visual, .Insert, .Command, .Hint]) {
+        for context in ([Context.List, .Reader, .Composer]) {
+            compiled.insert(KeyContext { mode, context }, compile_bindings(entries, mode, context)?)
+        }
+    }
+    Keymap { preset, counts, timeout_ms, bindings: compiled,
+        layers: Overlay { counts: .Some(counts), timeout_ms: .Some(timeout_ms), entries: move entries } }
+}
+
+pub fn Keymap.builtin(preset: Preset) -> Keymap {
+    Keymap.build(preset, Config.empty()) catch {
+        KeymapError { .. } => {
+            assert false
+            Keymap { preset, counts: false, timeout_ms: 1000, bindings: Map.new(), layers: Overlay.empty() }
+        }
+    }
+}
+
+pub fn Keymap.lookup(map: Keymap, mode: Mode, context: Context, keys: [Key]) -> Option<Action> {
+    map.lookup_display(mode, context, format_sequence(keys))
+}
+
+pub fn Keymap.lookup_display(map: Keymap, mode: Mode, context: Context, text: str) -> Option<Action> {
+    let .Some(bindings) = map.bindings.get_view(KeyContext { mode, context }) else { return .None }
+    bindings.exact.lookup(text)
+}
+
+pub fn Keymap.has_prefix(map: Keymap, mode: Mode, context: Context, text: str) -> bool {
+    let .Some(bindings) = map.bindings.get_view(KeyContext { mode, context }) else { return false }
+    bindings.prefixes.contains(text)
+}
+
+pub fn Keymap.bindings(map: Keymap, mode: Mode, context: Context) -> Vec<Binding> {
+    let .Some(bindings) = map.bindings.get_view(KeyContext { mode, context }) else { return [] }
+    bindings.ordered.clone()
+}

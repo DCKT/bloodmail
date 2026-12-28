@@ -1,0 +1,188 @@
+namespace rune_mail.keymap
+
+priv fn feed_many(mut engine: Engine, mode: Mode, ctx: Context, keys: str, now_ms: u64) -> Outcome fails { KeymapError } {
+    let outcome = Outcome.Unbound
+    for key in parse_sequence(keys)? { outcome = engine.feed(mode, ctx, key, now_ms) }
+    outcome
+}
+
+test "vim dispatches movement, counts and sequences" {
+    let engine = Engine.new(.Vim)
+    assert feed_many(mut engine, .Normal, .List, "j", 0)? == .Action(.MoveDown, 1)
+    assert feed_many(mut engine, .Normal, .List, "12k", 1)? == .Action(.MoveUp, 12)
+    assert feed_many(mut engine, .Normal, .List, "3dd", 2)? == .Action(.Trash, 3)
+    assert feed_many(mut engine, .Normal, .List, "0", 3)? == .Unbound
+    assert feed_many(mut engine, .Normal, .List, "99999999999j", 4)? == .Action(.MoveDown, 99999)
+    assert feed_many(mut engine, .Normal, .Reader, "j", 5)? == .Action(.ScrollDown, 1)
+    assert feed_many(mut engine, .Normal, .Composer, "0", 6)? == .Action(.BodyLineStart, 1)
+    assert feed_many(mut engine, .Normal, .Composer, "gg", 7)? == .Action(.BodyFirstLine, 1)
+}
+
+test "breaking a sequence consumes the key and clears the count" {
+    let engine = Engine.new(.Vim)
+    assert feed_many(mut engine, .Normal, .List, "5g", 5)? == .Pending
+    assert engine.pending_text() == "5g"
+    assert engine.pending_count() == .Some(5)
+    assert feed_many(mut engine, .Normal, .List, "j", 6)? == .Cancelled
+    assert engine.pending_text().is_empty()
+    assert feed_many(mut engine, .Normal, .List, "j", 7)? == .Action(.MoveDown, 1)
+    assert feed_many(mut engine, .Normal, .List, "5<C-[>", 8)? == .Cancelled
+    assert feed_many(mut engine, .Normal, .Reader, "z<Esc>", 9)? == .Cancelled
+    assert feed_many(mut engine, .Normal, .Reader, "<C-[>", 10)? == .Action(.BackToList, 1)
+}
+
+test "pending sequences expire and bare counts persist" {
+    let engine = Engine.new(.Vim)
+    assert feed_many(mut engine, .Normal, .List, "g", 30)? == .Pending
+    assert engine.deadline() == .Some(1030)
+    assert engine.tick(1029) == .None
+    assert engine.tick(1030) == .Some(.Cancelled)
+    assert engine.tick(1031) == .None
+    assert feed_many(mut engine, .Normal, .List, "5", 1031)? == .Pending
+    assert engine.deadline() == .None
+    assert engine.tick(100000) == .None
+    assert feed_many(mut engine, .Normal, .List, "j", 100000)? == .Action(.MoveDown, 5)
+    assert feed_many(mut engine, .Normal, .List, "g", 101000)? == .Pending
+    assert feed_many(mut engine, .Normal, .List, "i", 102000)? == .Unbound
+    assert feed_many(mut engine, .Normal, .List, "g", std.u64.MAX - 10)? == .Pending
+    assert engine.deadline() == .Some(std.u64.MAX)
+}
+
+test "context and mode changes clear pending input" {
+    let engine = Engine.new(.Vim)
+    assert feed_many(mut engine, .Normal, .List, "g", 0)? == .Pending
+    assert feed_many(mut engine, .Normal, .Reader, "x", 1)? == .Unbound
+    assert feed_many(mut engine, .Normal, .Reader, "g", 2)? == .Pending
+    assert feed_many(mut engine, .Insert, .Reader, "i", 3)? == .Unbound
+    assert feed_many(mut engine, .Insert, .Composer, "<D-CR>", 4)? == .Action(.Send, 1)
+    assert feed_many(mut engine, .Visual, .List, "V", 5)? == .Action(.ExitMode, 1)
+    assert feed_many(mut engine, .Normal, .Composer, "dd", 6)? == .Unbound
+}
+
+test "gmail has no default counts and uses reader-specific actions" {
+    let engine = Engine.new(.Gmail)
+    assert feed_many(mut engine, .Normal, .List, "5", 0)? == .Unbound
+    assert feed_many(mut engine, .Normal, .List, "g i", 1)? == .Action(.GoInbox, 1)
+    assert feed_many(mut engine, .Normal, .Reader, "<S-Space>", 2)? == .Action(.PageUp, 1)
+    assert feed_many(mut engine, .Insert, .Composer, "<Esc>", 3)? == .Action(.CloseComposer, 1)
+    assert feed_many(mut engine, .Normal, .Reader, "A", 4)? == .Action(.Attachments, 1)
+    assert feed_many(mut engine, .Insert, .Composer, "<D-S-a>", 5)? == .Action(.AttachFiles, 1)
+}
+
+test "key notation normalizes modifiers, aliases and Unicode" {
+    for pair in [
+        ("<S-g>", "G"), ("<C-R>", "<C-r>"), ("<D-ENTER>", "<D-CR>"),
+        ("<M-Ö>", "<A-ö>"), ("<S-ß>", "S"), ("<S-ᾐ>", "Ἠ"),
+        ("g　i", "gi"), ("<lt> >", "<lt><gt>"), ("<backspace><delete><F12>", "<BS><Del><F12>"),
+    ] {
+        let keys = parse_sequence(pair.0)?
+        assert format_sequence(keys) == pair.1
+    }
+    assert Key.new(.Char(std.text.Char('!')), Mods { shift: true }).notation() == "!"
+    assert Key.try_new(.F(13), Mods {}) == .None
+    for input in ["<C-d", "<>", "<Foo>", "", "　", "<S-1>", "<F01>", "<F13>"] {
+        let parsed = try parse_sequence(input)
+        assert parsed.is_err()
+    }
+}
+
+test "overrides layer shared, preset and narrower scopes" {
+    let config = Config.parse("""
+preset = "gmail"
+timeout_ms = 250
+[normal.mail]
+e = "archive"
+[normal.reader]
+e = "none"
+[normal.list]
+"<C-j>" = "move_down"
+[vim.normal.list]
+x = "star"
+[gmail.normal.list]
+x = "archive"
+[gmail]
+counts = true
+""")?
+    assert config.preset == .Some(.Gmail)
+    let engine = Engine.new(.Vim)
+    engine.configure(.Vim, config)?
+    assert feed_many(mut engine, .Normal, .List, "x", 0)? == .Action(.Star, 1)
+    assert feed_many(mut engine, .Normal, .Reader, "e", 1)? == .Unbound
+    assert feed_many(mut engine, .Normal, .List, "e", 2)? == .Action(.Archive, 1)
+    assert feed_many(mut engine, .Normal, .List, "g", 3)? == .Pending
+    assert engine.deadline() == .Some(253)
+    engine.configure(.Gmail, config)?
+    assert engine.pending_text().is_empty()
+    assert feed_many(mut engine, .Normal, .List, "3x", 4)? == .Action(.Archive, 3)
+    assert feed_many(mut engine, .Normal, .List, "<C-J>", 5)? == .Action(.MoveDown, 1)
+}
+
+test "overrides accept quoted keys, dotted keys, inline tables and TOML integer literals" {
+    let config = Config.parse("""
+timeout_ms = 0xff
+normal.list."<C-\\u004a>" = 'move_down' # comment
+normal.reader = { "@" = "star" }
+[ "normal" . 'composer' ]
+gg = "none"
+g = '''help'''
+""")?
+    let map = Keymap.build(.Vim, config)?
+    assert map.timeout_ms == 255
+    assert map.lookup(.Normal, .List, parse_sequence("<C-j>")?) == .Some(.MoveDown)
+    assert map.lookup(.Normal, .Reader, parse_sequence("@")?) == .Some(.Star)
+    assert map.lookup(.Normal, .Composer, parse_sequence("g")?) == .Some(.Help)
+}
+
+test "invalid overrides identify conflicts across both presets" {
+    let cases = [
+        ("[normal.list]\ng = \"help\"", "prefix"),
+        ("[vim.normal.list]\ng = \"help\"", "vim.normal.list"),
+        ("[gmail.normal.list]\n\"5\" = \"top\"\ncounts = true", "count"),
+        ("[normal.list]\n\"5\" = \"top\"", "start a count"),
+        ("[hint.global]\nab = \"exit_mode\"", "single keys"),
+        ("[normal.list]\nG = \"top\"\n\"<S-g>\" = \"bottom\"", "bound twice"),
+        ("[normal.list]\n\"<C-\" = \"top\"", "unterminated"),
+        ("[normal.list]\nx = \"explode\"", "explode"),
+        ("[normal.list]\nx = 3", "integer"),
+        ("[normal.lisst]\nx = \"top\"", "lisst"),
+        ("[normal.list\nx = 1", "line 1"),
+        ("timeout_ms = 0", "positive"),
+        ("[normal]\nlist = 3", "scope header"),
+        ("[normal.list]\nx = \"top\"\nx = \"help\"", "duplicate"),
+        ("foo = 1", "unknown section"),
+    ]
+    for pair in cases {
+        let result = try Config.parse(pair.0)
+        let .Err(error) = result else { assert false
+            return
+        }
+        assert error.message.contains(pair.1)
+    }
+}
+
+test "overrides validate the effective map and preserve existing settings" {
+    let original = Keymap.builtin(.Gmail)
+    let map = original.with_overrides("[normal.list]\n\"5\" = \"top\"\n")?
+    let invalid = try map.with_overrides("counts = true")
+    assert invalid.is_err()
+    let map = map.with_overrides("[normal.reader]\nq = \"back_to_list\"")?
+    assert map.lookup(.Normal, .List, parse_sequence("5")?) == .Some(.Top)
+    assert map.lookup(.Normal, .Reader, parse_sequence("q")?) == .Some(.BackToList)
+    assert original.lookup(.Normal, .List, parse_sequence("5")?) == .None
+}
+
+test "commands parse actions, exact argument spacing and preset changes" {
+    assert parse_command(":trash")? == .Run(.Trash)
+    assert parse_command("wq")? == .Run(.Send)
+    assert parse_command("  q  ")? == .Quit
+    assert parse_command(":q!")? == .Run(.Discard)
+    assert parse_command("label Work Stuff")? == .Label("Work Stuff")
+    assert parse_command("move Archive")? == .Move("Archive")
+    assert parse_command(": search　from:bob  has:attachment")? == .Search("from:bob  has:attachment")
+    assert parse_command("set keymap = vim")? == .SetKeymap(.Vim)
+    assert parse_command("set keymap=gmail")? == .SetKeymap(.Gmail)
+    for invalid in [":", "help now", "move", "search", "unknown", "set keymap=emacs", "set keymap"] {
+        let parsed = try parse_command(invalid)
+        assert parsed.is_err()
+    }
+}

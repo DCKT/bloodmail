@@ -1,0 +1,47 @@
+namespace mail
+
+priv fn cache_search_hit(path: str, token: str, id: str) -> bool needs { Sqlite, Network, std.sys.Clock } fails { Error, NetworkError } {
+    {
+        let db = open(path)?
+        defer close(move db)
+        if thread_summary(db, id)?.is_some() { return true }
+    }
+    let .Some(remote) = gmail_thread(token, id)? else { return false }
+    let db = sync_writer(path)?
+    defer close(move db)
+    if thread_summary(db, id)?.is_some() { return true }
+    for message in remote.messages {
+        if message_exists(db, message.id)? { fail NetworkError.MalformedResponse }
+    }
+    store_thread(db, id, .Some(remote.clone()))?
+    true
+}
+
+pub fn online_search(path: str, query: str) -> Vec<str> needs { Sqlite, Network, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error, NetworkError } {
+    if offline() { fail NetworkError.Offline }
+    if query.trim().is_empty() { return [] }
+    let owner = {
+        let db = open(path)?
+        defer close(move db)
+        let .Some(value) = account(db)? else { fail NetworkError.MissingAccount }
+        value
+    }
+    let session = open_session(load_client()?, owner)?
+    let ids = Vec.new<str>()
+    let seen = Set.new<str>()
+    let tokens = Set.new<str>()
+    let params: Vec<(str, str)> = [("q", query.clone()), ("maxResults", "50")]
+    for _page in 0..4 {
+        let page = gmail_get<GmailThreadPage>(session.raw, "threads", params)?
+        for hit in page.threads {
+            if hit.id.is_empty() { fail NetworkError.MalformedResponse }
+            if !seen.insert(hit.id.clone()) { continue }
+            if cache_search_hit(path, session.raw, hit.id)? { ids.push(hit.id.clone()) }
+            if seen.len() == 50 { return ids }
+        }
+        let .Some(next) = page.nextPageToken else { break }
+        if next.is_empty() || !tokens.insert(next.clone()) { fail NetworkError.MalformedResponse }
+        params = [("q", query.clone()), ("maxResults", "50"), ("pageToken", next.clone())]
+    }
+    ids
+}

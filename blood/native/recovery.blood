@@ -1,0 +1,63 @@
+namespace rune_mail.native
+
+priv fn held_drafts(mut app: App, db: mail.Database) needs { mail.Sqlite } fails { mail.Error } {
+    app.held.clear()
+    let held = mail.held_drafts(db)?
+    for item in held {
+        let draft = item.draft
+        app.held.insert(draft.id.clone(), item.clone())
+        let existing = false
+        for row in mut app.rows {
+            if row.id == draft.id {
+                row.snippet = "Check Gmail before recovery"
+                existing = true
+            }
+        }
+        if !existing {
+            app.rows.push(mail.ThreadSummary {
+                id: draft.id.clone(), subject: draft.subject.clone(), snippet: "Check Gmail before recovery",
+                senders: app.account.clone(), last_date: draft.updated_at, message_count: 1, unread_count: 0,
+            })
+        }
+    }
+    if !held.is_empty() {
+        app.rows.sort_by { a, b => if a.last_date != b.last_date { b.last_date.cmp(a.last_date) } else { a.id.cmp(b.id) } }
+    }
+}
+
+priv fn held_open(mut app: App) -> bool {
+    let .Some(item) = app.held.get_cloned(app.state.selected_id) else { return false }
+    app.recovery = .Some(move item)
+    app.state.overlay = .Recovery
+    true
+}
+
+priv fn recovery_controls(mut controls: Vec<ViewControl>, mut elements: Vec<Element>, app: App) {
+    let .Some(item) = app.recovery else { return }
+    element(mut elements, "overlay-subject", item.draft.subject)
+    if item.message_id.is_empty() {
+        element(mut elements, "overlay-warning", "Check Gmail Drafts for this message before deciding.")
+    } else {
+        element(mut elements, "overlay-warning", "Check Gmail Sent for this Message-ID before deciding.")
+        element(mut elements, "overlay-message-id", item.message_id)
+    }
+    if app.can_write {
+        controls.push(ViewControl { action: "recovery/keep", title: "Recover local draft" })
+        controls.push(ViewControl { action: "recovery/dismiss", title: "Dismiss local copy" })
+    }
+}
+
+priv fn draft_recovery(mut app: App, action: str) -> Option<Effect> needs { mail.Sqlite } fails { mail.Error } {
+    if action != "recovery/keep" && action != "recovery/dismiss" { return .None }
+    if app.state.overlay != .Recovery || !app.can_write { return .Some(.None) }
+    let .Some(item) = app.recovery else { return .Some(.None) }
+    let keep = action == "recovery/keep"
+    let writer = mail.open_writer(app.path)?
+    defer mail.close(move writer)
+    let changed = mail.resolve_held(writer, item.draft.id, item.revision, keep)?
+    app.recovery = .None
+    app.state.overlay = .None
+    app.state.notice = if !changed { "Draft changed. Review it again." }
+        else if keep { "Recovered local draft" } else { "Dismissed local copy" }
+    .Some(.Reload)
+}

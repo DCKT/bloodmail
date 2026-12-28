@@ -1,0 +1,6 @@
+Package {
+    name: "rmail"
+    version: "0.1.0"
+    entry: "rmail.main"
+    deps: [Dep { name: "mail", source: .Path { path: "../mail" }, allow_ffi: true }]
+}

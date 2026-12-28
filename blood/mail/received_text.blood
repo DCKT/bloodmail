@@ -1,0 +1,106 @@
+namespace mail
+
+priv fn mime_tag_end(html: str, from: u64) -> u64 {
+    let quote: u8 = 0
+    for at in from..html.len() {
+        let byte = html.byte(at)
+        if quote != 0 {
+            if byte == quote { quote = 0 }
+        } else if byte == 34 || byte == 39 { quote = byte }
+        else if byte == 62 { return at }
+    }
+    html.len()
+}
+
+priv fn mime_entity_value(raw: str) -> u32 {
+    match raw {
+        "amp" => '&'
+        "lt" => '<'
+        "gt" => '>'
+        "quot" => '"'
+        "apos" => '\''
+        "nbsp" => ' '
+        _ => {
+            if !raw.starts_with("#") { return 0 }
+            let hex = raw.starts_with("#x") || raw.starts_with("#X")
+            let first: u64 = if hex { 2 } else { 1 }
+            let base: u32 = if hex { 16 } else { 10 }
+            if raw.len() <= first || raw.len() > 10 { return 0 }
+            let value: u32 = 0
+            for at in first..raw.len() {
+                let digit = mime_hex(raw.byte(at)).to_u32()
+                if digit >= base { return 0 }
+                value = value * base + digit
+                if value > 1114111 { return 0 }
+            }
+            if value >= 55296 && value <= 57343 { 0 } else { value }
+        }
+    }
+}
+
+// Search and replies need plain text even when the sender provided only HTML.
+// This conversion produces text only; rendering HTML uses the reader sanitizer.
+priv fn mime_html_text(html: str) -> str {
+    let max = html.floor_char_boundary(std.num.min(html.len(), 2097152))
+    let input = html[0..max].clone()
+    let lower_bytes = std.bytes.Bytes.with_capacity(max)
+    for byte in 0..max {
+        let b = input.byte(byte)
+        lower_bytes.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    let lower = lower_bytes.to_str() ?? input.clone()
+    let output = ""
+    let at: u64 = 0
+    let separator = ""
+    while at < max {
+        if input.byte(at) == 60 {
+            let tail = lower[at..max]
+            if tail.starts_with("<!--") {
+                let end = lower.find_from("-->", at + 4) ?? max
+                at = std.num.min(max, end + 3)
+                continue
+            }
+            let end = mime_tag_end(input, at + 1)
+            if end == max { break }
+            let name_at = if at + 1 < end && input.byte(at + 1) == 47 { at + 2 } else { at + 1 }
+            let name_end = name_at
+            while name_end < end {
+                let byte = lower.byte(name_end)
+                if (byte < 97 || byte > 122) && (byte < 48 || byte > 57) { break }
+                name_end += 1
+            }
+            let name = lower[name_at..name_end]
+            at = end + 1
+            if name == "script" || name == "style" || name == "title" || name == "head" {
+                let close = lower.find_from("</$name", at) ?? max
+                let close_end = mime_tag_end(input, close)
+                at = std.num.min(max, close_end + 1)
+            } else if name == "br" || name == "p" || name == "div" || name == "li" || name == "tr" ||
+                name == "blockquote" || (name.len() == 2 && name.starts_with("h")) {
+                separator = "\n"
+            }
+            continue
+        }
+        let point = std.text.decode_char(input, at)
+        let char = point.c
+        at += point.len
+        if char == '&' {
+            let end = input.find_from(";", at) ?? max
+            if end < max && end - at <= 10 {
+                let entity = mime_entity_value(input[at..end])
+                if entity != 0 {
+                    char = std.text.Char(entity)
+                    at = end + 1
+                }
+            }
+        }
+        if std.text.is_whitespace(char) {
+            if separator.is_empty() { separator = " " }
+        } else if char >= 32 {
+            if !output.is_empty() { output.push(separator) }
+            separator.clear()
+            std.text.push_char(mut output, char)
+        }
+    }
+    output
+}

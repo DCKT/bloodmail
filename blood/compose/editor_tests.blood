@@ -1,0 +1,87 @@
+namespace rune_mail.compose
+
+test "formatting and undo preserve UTF-8 ranges" {
+    let editor = Composer.open(Draft { body: "café!" }, .Body)
+    editor.select(Selection { anchor: 0, head: 5 })
+    editor.toggle_style(.Bold)
+    editor.select(Selection { anchor: 5, head: 5 })
+    editor.toggle_style(.Italic)
+    editor.edit(.Body, "café́!")
+    assert editor.snapshot().formatting == [
+        FormatRange { start: 0, end: 5, style: .Bold },
+        FormatRange { start: 5, end: 7, style: .Italic },
+    ]
+    assert editor.undo()
+    assert editor.value(.Body) == "café!"
+    assert editor.redo()
+    assert editor.selection().head == 7
+}
+
+test "motion keeps the preferred grapheme column through shorter lines" {
+    let editor = Composer.open(Draft { body: "abc👨‍👦z\r\n\nx\n  stuff" }, .Body)
+    editor.select(Selection { anchor: 3, head: 3 })
+    assert editor.motion(.BodyDown, 1)
+    assert editor.position() == "2:1"
+    assert editor.motion(.BodyDown, 1)
+    assert editor.position() == "3:1"
+    assert editor.motion(.BodyDown, 1)
+    assert editor.position() == "4:4"
+    assert editor.motion(.BodyLineEnd, 1)
+    assert editor.position() == "4:7"
+    assert editor.motion(.BodyUp, 3)
+    assert editor.position() == "1:5"
+    assert editor.motion(.BodyLeft, 1)
+    assert editor.selection().head == 3
+    assert !editor.dirty
+}
+
+test "word motions distinguish punctuation and words" {
+    let editor = Composer.open(Draft { body: "a_b...\n  café! " }, .Body)
+    assert editor.motion(.BodyNextWord, 2)
+    assert editor.selection().head == 9
+    assert editor.motion(.BodyWordEnd, 1)
+    assert editor.selection().head == 12
+    assert editor.motion(.BodyPreviousWord, 99999)
+    assert editor.selection().head == 0
+}
+
+test "reply recipients and forward draft threading match the mailbox" {
+    let original = Original {
+        thread_id: "thread", message_id: "message", internet_id: "message@domain.test", references: ["older@domain.test"],
+        from: "\"Example, Sender\" <source@example.test>", to: "self@example.test, copy@example.test",
+        cc: "copy@example.test, other@example.test", subject: "RE: subject", date: "Yesterday", text: "Line\r\nSecond\n",
+    }
+    let reply = Draft.reply(original, ["self@example.test"], true)
+    assert reply.to == "\"Example, Sender\" <source@example.test>, copy@example.test"
+    assert reply.cc == "other@example.test"
+    assert reply.subject == "RE: subject"
+    assert reply.body == "\n\nOn Yesterday, Example, Sender wrote:\n> Line\n> Second"
+    assert reply.to_mail("draft", 0).thread_id == .Some("thread")
+    let forwarded = Draft.forward(original).to_mail("draft", 0)
+    assert forwarded.thread_id.is_none()
+    assert forwarded.to.is_empty()
+    assert forwarded.kind is .Forward { thread: "thread", message: "message" }
+}
+
+test "draft adapters preserve owned attachment bytes and formatting" {
+    let editor = Composer.open(Draft { to: "x@example.test", body: "hello" }, .Body)
+    editor.add_attachments([Attachment { filename: " ..document.pdf. ", content_type: "application/pdf", bytes: [0, 1, 255] }])?
+    editor.select(Selection { anchor: 1, head: 3 })
+    editor.toggle_style(.Underline)
+    editor.snapshot().validate()?
+    let row = editor.snapshot().to_mail("draft", 123)
+    assert row.attachments[0].bytes == "AAH/"
+    let restored = Draft.from_mail(row)?
+    assert restored.attachments[0].filename == "document.pdf"
+    assert restored.attachments[0].bytes == [0, 1, 255]
+    assert restored.formatting == [FormatRange { start: 1, end: 3, style: .Underline }]
+}
+
+test "attachment limits are checked before changing the draft" {
+    let large: Vec<u8> = Vec.filled(MAX_BYTES + 1, 0)
+    let editor = Composer.open(Draft { attachments: [Attachment { filename: "large", content_type: "", bytes: move large }] }, .To)
+    assert (try editor.add_attachments([Attachment { filename: "tiny", content_type: "", bytes: [] }])).is_err()
+    assert !editor.dirty
+    let malformed = mail.Draft { id: "draft", attachments: [mail.Attachment { name: "bad", bytes: "???" }] }
+    assert (try Draft.from_mail(malformed)).is_err()
+}

@@ -1,0 +1,164 @@
+namespace rune_mail.keymap
+
+pub fn Config.parse(text: str) -> Config fails { KeymapError } {
+    let config = parse_config(text)?
+    Keymap.build(.Vim, config)?
+    Keymap.build(.Gmail, config)?
+    config
+}
+
+pub fn Keymap.with_overrides(map: Keymap, text: str) -> Keymap fails { KeymapError } {
+    let config = parse_config(text)?
+    // Build the layers over the existing map, including a previous set of overrides.
+    build_from_layers(map.preset, map.layers, config)?
+}
+
+priv fn setting_error(setting: str, reason: str) -> KeymapError {
+    KeymapError { message: "setting \"$setting\": $reason" }
+}
+
+priv fn unknown_section(section: str) -> KeymapError {
+    KeymapError {
+        message: "unknown section \"$section\" (expected counts, timeout_ms, preset, vim, gmail, or a mode: normal, visual, insert, command, hint)"
+    }
+}
+
+priv fn section_error(section: str, reason: str) -> KeymapError {
+    KeymapError { message: "[$section] $reason" }
+}
+
+priv fn readable_type(value: ConfigValue) -> str {
+    match value {
+        .Text(_) => "a string"
+        .Bool(_) => "a boolean"
+        .Integer(_) => "an integer"
+        .Other(kind) => kind.clone()
+    }
+}
+
+priv fn validate_table(path: [str]) fails { KeymapError } {
+    let offset: u64 = if Preset.from_name(path[0]).is_some() { 1 } else { 0 }
+    if offset == path.len() { return }
+    let mode = path[offset]
+    if Mode.from_name(mode).is_none() {
+        if mode == "preset" || mode == "counts" || mode == "timeout_ms" {
+            fail setting_error(mode, "expected a scalar value")
+        }
+        fail unknown_section(mode)
+    }
+    if path.len() == offset + 1 { return }
+    let scope = path[offset + 1]
+    if Scope.from_name(scope).is_none() {
+        fail section_error(mode, "unknown scope \"$scope\" (expected global, mail, list, reader, composer)")
+    }
+    if path.len() > offset + 2 {
+        fail binding_error(section_name(path, offset + 2), path[offset + 2], "action must be a string, found a table")
+    }
+}
+
+priv fn section_name(path: [str], len: u64) -> str {
+    let result = path[0].clone()
+    for i in 1..len {
+        result.push(".")
+        result.push(path[i])
+    }
+    result
+}
+
+priv fn setting_counts(value: ConfigValue) -> bool fails { KeymapError } {
+    let .Bool(enabled) = value else { fail setting_error("counts", "expected true or false") }
+    enabled
+}
+
+priv fn setting_timeout(value: ConfigValue) -> u64 fails { KeymapError } {
+    if value is .Integer(ms) {
+        if ms > 0 { return ms.to_u64() }
+    }
+    fail setting_error("timeout_ms", "expected a positive integer (milliseconds)")
+}
+
+priv fn apply_value(mut overlay: Overlay, path: [str], base: u64, value: ConfigValue) fails { KeymapError } {
+    let first = path[base]
+    let level = path.len() - base
+    if level == 1 {
+        if first == "counts" {
+            overlay.counts = .Some(setting_counts(value)?)
+            return
+        }
+        if first == "timeout_ms" {
+            overlay.timeout_ms = .Some(setting_timeout(value)?)
+            return
+        }
+    }
+    let .Some(mode) = Mode.from_name(first) else { fail unknown_section(first) }
+    let mode_section = section_name(path, base + 1)
+    if level == 1 {
+        fail section_error(mode_section, "expected a table with scope sections such as [$mode_section.list], found ${readable_type(value)}")
+    }
+    let scope_key = path[base + 1]
+    if level == 2 {
+        fail section_error(mode_section,
+            "\"$scope_key\" is ${readable_type(value)}, not a scope table. Bindings belong under a scope header, e.g. [$mode_section.list] with $scope_key = ... (scopes: global, mail, list, reader, composer)")
+    }
+    let .Some(scope) = Scope.from_name(scope_key) else {
+        fail section_error(first, "unknown scope \"$scope_key\" (expected global, mail, list, reader, composer)")
+    }
+    let section = section_name(path, base + 2)
+    let spelling = path[base + 2]
+    if level > 3 { fail binding_error(section, spelling, "action must be a string, found a table") }
+    let sequence = parse_sequence(spelling) catch {
+        e => {
+            let delim = e.message.find("\": ") ?? e.message.len()
+            let reason = if delim == e.message.len() { e.message.clone() } else { e.message[delim + 3..e.message.len()].clone() }
+            fail binding_error(section, spelling, reason)
+        }
+    }
+    if mode.passthrough() && sequence.len() > 1 {
+        fail binding_error(section, spelling, "$first mode binds single keys only, not sequences (text input must reach the editor)")
+    }
+    for entry in overlay.entries {
+        if entry.mode == mode && entry.scope == scope && compare_keys(entry.keys, sequence) == .Equal {
+            let notation = format_sequence(sequence)
+            fail KeymapError { message: "[$section] key \"$notation\" is bound twice" }
+        }
+    }
+    let .Text(action_name) = value else {
+        fail binding_error(section, spelling, "action must be a string, found ${readable_type(value)}")
+    }
+    let action: Option<Action> = if action_name == "none" { .None } else {
+        let .Some(parsed) = Action.from_name(action_name) else {
+            fail binding_error(section, spelling, "unknown action \"$action_name\"")
+        }
+        .Some(parsed)
+    }
+    overlay.entries.push(Entry { mode, scope, keys: move sequence, action, section: move section })
+}
+
+priv fn parse_config(text: str) -> Config fails { KeymapError } {
+    let config = Config.empty()
+    let document = parse_toml_config(text)?
+    for table in document.tables { validate_table(table)? }
+    for assignment in document.assignments {
+        let path = assignment.path
+        let first = path[0]
+        if first == "preset" && path.len() == 1 {
+            let .Text(preset) = assignment.value else { fail setting_error("preset", "expected \"vim\" or \"gmail\"") }
+            let .Some(value) = Preset.from_name(preset) else {
+                fail setting_error("preset", "unknown preset \"$preset\" (expected \"vim\" or \"gmail\")")
+            }
+            config.preset = .Some(value)
+        } else if Preset.from_name(first) is .Some(preset) {
+            if path.len() == 1 {
+                fail section_error(first, "expected a table of [$first.<mode>.<scope>] sections, found ${readable_type(assignment.value)}")
+            }
+            if preset == .Vim {
+                apply_value(mut config.vim, path, 1, assignment.value)?
+            } else {
+                apply_value(mut config.gmail, path, 1, assignment.value)?
+            }
+        } else {
+            apply_value(mut config.shared, path, 0, assignment.value)?
+        }
+    }
+    config
+}

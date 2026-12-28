@@ -1,0 +1,69 @@
+namespace mail
+
+priv fn put_body(db: Database, id: str, raw: [u8], parsed: Received) needs { Sqlite } fails { Error } {
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    if body_pending(db, id)? {
+        let names = parsed.attachment_names()
+        run(db, "INSERT INTO bodies(message_id, text, html_unsanitized, raw, attachment_names)
+            VALUES(?, ?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET text = excluded.text,
+            html_unsanitized = excluded.html_unsanitized, raw = excluded.raw, attachment_names = excluded.attachment_names",
+            [.Text(id.clone()), optional_param(parsed.text), optional_param(parsed.html), .Blob(raw.to_vec()),
+                .Text(std.text.join(names, "\n"))])?
+        run(db, "UPDATE messages SET body_state = 1, body_failures = 0, body_next_at = 0 WHERE id = ?", [.Text(id.clone())])?
+        reindex(db, id)?
+    }
+    execute(db, "COMMIT")?
+}
+
+priv fn body_pending(db: Database, id: str) -> bool needs { Sqlite } fails { Error } {
+    scalar(db, "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ? AND body_state = 0)", [.Text(id.clone())])? != 0
+}
+
+pub fn fetch_body(path: str, id: str) needs { Sqlite, Network, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error, NetworkError } {
+    if offline() { fail NetworkError.Offline }
+    let owner = {
+        let db = open(path)?
+        defer close(move db)
+        if !body_pending(db, id)? { return }
+        let .Some(value) = account(db)? else { fail NetworkError.MissingAccount }
+        value
+    }
+    let session = open_session(load_client()?, owner)?
+    let .Some(raw) = gmail_raw(session.raw, id)? else { return }
+    let parsed = parse_received(raw)
+    let db = sync_writer(path)?
+    defer close(move db)
+    put_body(db, id, raw, parsed)?
+}
+
+priv fn body_failed(db: Database, id: str, now_seconds: i64) needs { Sqlite } fails { Error } {
+    run(db, "UPDATE messages SET body_failures = body_failures + 1,
+        body_next_at = ?1 + MIN(86400, 300 << MIN(body_failures, 20)) WHERE id = ?2 AND body_state = 0",
+        [.Int(now_seconds), .Text(id.clone())])?
+}
+
+priv fn fetch_bodies(path: str, token: str, limit: u64) needs { Sqlite, Network, std.sys.Clock } fails { Error, NetworkError } {
+    let ids = {
+        let db = open(path)?
+        defer close(move db)
+        let now_seconds = now_ms() / 1000
+        query_ids(db, "SELECT id FROM messages WHERE body_state = 0 AND body_next_at <= ?
+            ORDER BY internal_date DESC LIMIT ?", [.Int(now_seconds), .Int(limit.to_i64())])?
+    }
+    for id in ids {
+        let outcome = try gmail_raw(token, id)
+        if outcome is .Err(NetworkError.Status { code }) && code == 401 { fail NetworkError.Status { code } }
+        if outcome is .Err(NetworkError.Status { code }) && code == 429 { break }
+        {
+            let db = sync_writer(path)?
+            defer close(move db)
+            match outcome {
+                .Ok(.Some(raw)) => put_body(db, id, raw, parse_received(raw))?
+                .Ok(.None) => put_body(db, id, [], Received {})?
+                .Err(_) => body_failed(db, id, now_ms() / 1000)?
+            }
+        }
+        std.time.sleep(std.time.nanos(600000000))
+    }
+}

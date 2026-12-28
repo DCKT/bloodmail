@@ -1,0 +1,161 @@
+namespace mail
+
+priv const GMAIL: str = "https://gmail.googleapis.com/gmail/v1/users/me"
+
+@derive(std.Json)
+priv struct GmailProfile { emailAddress: str, historyId: str }
+
+@derive(std.Json)
+priv struct GmailLabel { id: str, name: str, r#type: str = "" }
+
+@derive(std.Json)
+priv struct GmailLabels { labels: Vec<GmailLabel> = [] }
+
+@derive(std.Json)
+priv struct GmailThreadRef { id: str, historyId: Option<str> = .None }
+
+@derive(std.Json)
+priv struct GmailThreadPage {
+    threads: Vec<GmailThreadRef> = []
+    nextPageToken: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct GmailHeader { name: str, value: str }
+
+@derive(std.Json)
+priv struct GmailPayload { headers: Vec<GmailHeader> = [] }
+
+@derive(std.Json)
+priv struct GmailMessage {
+    id: str
+    threadId: str
+    historyId: Option<str> = .None
+    labelIds: Vec<str> = []
+    snippet: str = ""
+    internalDate: Option<str> = .None
+    payload: Option<GmailPayload> = .None
+}
+
+@derive(std.Json)
+priv struct GmailThread {
+    id: str
+    historyId: Option<str> = .None
+    messages: Vec<GmailMessage> = []
+}
+
+@derive(std.Json)
+priv struct GmailMessageRef {
+    id: str
+    threadId: str
+    labelIds: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct GmailMessageEvent {
+    message: GmailMessageRef
+    labelIds: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct GmailHistoryRecord {
+    messagesAdded: Vec<GmailMessageEvent> = []
+    messagesDeleted: Vec<GmailMessageEvent> = []
+    labelsAdded: Vec<GmailMessageEvent> = []
+    labelsRemoved: Vec<GmailMessageEvent> = []
+}
+
+@derive(std.Json)
+priv struct GmailHistoryPage {
+    history: Vec<GmailHistoryRecord> = []
+    historyId: Option<str> = .None
+    nextPageToken: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct GmailRaw { id: str, raw: str }
+
+priv struct GmailHistory { records: Vec<GmailHistoryRecord>, history: Option<str> }
+
+priv fn gmail_request(token: str, verb: str, route: str, query: [(str, str)], body: str) -> HttpResponse needs { Network } fails { NetworkError } {
+    let url = "$GMAIL/$route"
+    let prefix = "?"
+    for (name, value) in query {
+        url.push("$prefix$name=${url_component(value)}")
+        prefix = "&"
+    }
+    request(HttpRequest { url, method: verb.clone(), token: token.clone(), content_type: if body.is_empty() { "" } else { "application/json" }, body: body.clone() })?
+}
+
+priv fn gmail_get<T: std.Json>(token: str, route: str, query: [(str, str)]) -> T needs { Network } fails { NetworkError } {
+    response_json<T>(gmail_request(token, "GET", route, query, "")?)?
+}
+
+priv fn gmail_thread(token: str, id: str) -> Option<GmailThread> needs { Network } fails { NetworkError } {
+    let result = gmail_request(token, "GET", "threads/${url_component(id)}",
+        [("format", "metadata"), ("metadataHeaders", "From"), ("metadataHeaders", "To"),
+            ("metadataHeaders", "Cc"), ("metadataHeaders", "Subject"), ("metadataHeaders", "Date")], "")?
+    if result.status == 404 { return .None }
+    let thread = response_json<GmailThread>(result)?
+    if thread.id != id || thread.messages.is_empty() { fail NetworkError.MalformedResponse }
+    let seen = Set.new<str>()
+    for message in thread.messages {
+        if message.id.is_empty() || message.threadId != id || !seen.insert(message.id.clone()) { fail NetworkError.MalformedResponse }
+    }
+    .Some(thread)
+}
+
+priv fn gmail_history(token: str, history_id: str) -> Option<GmailHistory> needs { Network } fails { NetworkError } {
+    let records = Vec.new<GmailHistoryRecord>()
+    let query: Vec<(str, str)> = [("startHistoryId", history_id.clone())]
+    let seen = Set.new<str>()
+    let history: Option<str> = .None
+    loop {
+        let response = gmail_request(token, "GET", "history", query, "")?
+        if response.status == 404 && seen.len() == 0 { return .None }
+        let page = response_json<GmailHistoryPage>(response)?
+        if seen.len() == 0 { history = page.historyId.clone() }
+        for item in page.history { records.push(item.clone()) }
+        let .Some(next) = page.nextPageToken else { return .Some(GmailHistory { records, history }) }
+        if next.is_empty() || !seen.insert(next.clone()) { fail NetworkError.MalformedResponse }
+        query = [("startHistoryId", history_id.clone()), ("pageToken", next.clone())]
+    }
+}
+
+priv fn gmail_threads(token: str, query_text: str, label: Option<str>) -> Vec<GmailThreadRef> needs { Network } fails { NetworkError } {
+    let query: Vec<(str, str)> = [("q", query_text.clone()), ("maxResults", "500")]
+    if label is .Some(id) { query.push(("labelIds", id.clone())) }
+    let params = query.clone()
+    let results = Vec.new<GmailThreadRef>()
+    let seen = Set.new<str>()
+    loop {
+        let page = gmail_get<GmailThreadPage>(token, "threads", params)?
+        for thread in page.threads {
+            if thread.id.is_empty() { fail NetworkError.MalformedResponse }
+            results.push(thread.clone())
+        }
+        let .Some(next) = page.nextPageToken else { return results }
+        if next.is_empty() || !seen.insert(next.clone()) { fail NetworkError.MalformedResponse }
+        params = query.clone()
+        params.push(("pageToken", next.clone()))
+    }
+}
+
+priv fn gmail_raw(token: str, id: str) -> Option<Vec<u8>> needs { Network } fails { NetworkError } {
+    let result = gmail_request(token, "GET", "messages/${url_component(id)}", [("format", "raw")], "")?
+    if result.status == 404 { return .None }
+    let data = response_json<GmailRaw>(result)?
+    if data.id != id || data.raw.is_empty() { fail NetworkError.MalformedResponse }
+    let encoded: [u8] = data.raw
+    let alphabet = if data.raw.ends_with("=") { std.enc.Base64.Url } else { std.enc.Base64.UrlNoPad }
+    .Some(std.enc.base64_decode_vec_with(encoded, alphabet, .Strict) ?? fail NetworkError.MalformedResponse)
+}
+
+priv fn header(message: GmailMessage, name: str) -> str {
+    if message.payload is .Some(part) {
+        for entry in part.headers {
+            if std.text.eq_ignore_ascii_case(entry.name, name) { return decode_mime_words(entry.value) }
+        }
+    }
+    ""
+}

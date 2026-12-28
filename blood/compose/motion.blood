@@ -1,0 +1,174 @@
+namespace rune_mail.compose
+
+
+priv fn next(text: str, at: u64) -> u64 {
+    if at == text.len() { at } else { std.text.next_grapheme(text, at) }
+}
+
+priv fn previous(text: str, at: u64) -> u64 {
+    if at == 0 { at } else { std.text.prev_grapheme(text, at) }
+}
+
+priv fn floor_grapheme(text: str, at: u64) -> u64 {
+    if at == text.len() || at == 0 { return at }
+    let position = line_start(text, at)
+    while position < at {
+        let after = next(text, position)
+        if after > at { break }
+        position = after
+    }
+    position
+}
+
+priv fn line_start(text: str, at: u64) -> u64 {
+    let offset = at
+    while offset > 0 && text.byte(offset - 1) != 10 { offset -= 1 }
+    offset
+}
+
+priv fn line_end(text: str, at: u64) -> u64 {
+    let newline = text.find_from("\n", at) ?? text.len()
+    if newline > at && newline < text.len() && text.byte(newline - 1) == 13 {
+        newline - 1
+    } else { newline }
+}
+
+priv fn last_on_line(text: str, line: u64) -> u64 {
+    std.num.max(line, previous(text, line_end(text, line)))
+}
+
+priv fn first_nonblank(text: str, line: u64) -> u64 {
+    let end = line_end(text, line)
+    let at = line
+    while at < end {
+        let after = next(text, at)
+        if !text[at..after].trim().is_empty() { return at }
+        at = after
+    }
+    line
+}
+
+@derive(Copy, Eq)
+priv enum Class { Space, Word, Punctuation }
+
+priv fn class(text: str, at: u64) -> Class {
+    if at == text.len() { return .Space }
+    for scalar in text[at..text.len()].chars() {
+        if std.text.is_alphanumeric(scalar) || scalar == '_' { return .Word }
+        if !std.text.is_whitespace(scalar) { return .Punctuation }
+        return .Space
+    }
+    .Space
+}
+
+priv fn word_target(text: str, from: u64, action: rune_mail.keymap.Action) -> u64 {
+    let at = from
+    if action == .BodyPreviousWord {
+        while at > 0 && class(text, previous(text, at)) == .Space { at = previous(text, at) }
+        if at == 0 { return at }
+        at = previous(text, at)
+        let kind = class(text, at)
+        while at > 0 && class(text, previous(text, at)) == kind { at = previous(text, at) }
+        return at
+    }
+    if at == text.len() { return at }
+    if action == .BodyNextWord {
+        let kind = class(text, at)
+        while at < text.len() && class(text, at) == kind { at = next(text, at) }
+    } else {
+        at = next(text, at)
+    }
+    while at < text.len() && class(text, at) == .Space { at = next(text, at) }
+    if at == text.len() { return last_on_line(text, line_start(text, at)) }
+    if action == .BodyWordEnd {
+        let kind = class(text, at)
+        while class(text, next(text, at)) == kind { at = next(text, at) }
+    }
+    at
+}
+
+priv fn vertical_target(text: str, start: u64, action: rune_mail.keymap.Action, count: u64, column: u64) -> u64 {
+    let line = start
+    let first: u64 = if action == .BodyLineEnd { 1 } else { 0 }
+    for _ in first..std.num.max(first, count) {
+        if action == .BodyUp {
+            if line == 0 { break }
+            line = line_start(text, line - 1)
+        } else {
+            let nl = text.find_from("\n", line) catch { NotFound { .. } => break }
+            line = nl + 1
+        }
+    }
+    let stop = last_on_line(text, line)
+    let at = line
+    for _ in 0..column {
+        if at == stop { break }
+        at = next(text, at)
+    }
+    at
+}
+
+pub fn Composer.position(editor: Composer) -> str {
+    let text = editor.draft.body
+    let at = editor.caret.head
+    let line: u64 = 1
+    for byte in 0..at {
+        if text.byte(byte) == 10 { line += 1 }
+    }
+    let column = std.text.grapheme_count(text[line_start(text, at)..at]) + 1
+    "$line:$column"
+}
+
+pub fn Composer.motion(mut editor: Composer, action: rune_mail.keymap.Action, count: u64) -> bool {
+    let text = editor.draft.body
+    let at = floor_grapheme(text, editor.caret.head)
+    let line = line_start(text, at)
+    let keep: Option<u64> = .None
+    let result = match action {
+        .BodyLeft | .BodyRight => {
+            let limit = last_on_line(text, line)
+            for _ in 0..count {
+                let to = if action == .BodyLeft { std.num.max(previous(text, at), line) }
+                    else { std.num.max(at, std.num.min(next(text, at), limit)) }
+                if to == at { break }
+                at = to
+            }
+            at
+        }
+        .BodyDown | .BodyUp | .BodyLineEnd => {
+            let column = if action == .BodyLineEnd { std.u64.MAX }
+                else { editor.desired_column ?? std.text.grapheme_count(text[line..at]) }
+            keep = .Some(column)
+            vertical_target(text, line, action, count, column)
+        }
+        .BodyLineStart => line
+        .BodyFirstNonblank | .BodyInsertStart => first_nonblank(text, line)
+        .BodyAppend => std.num.min(next(text, at), line_end(text, line))
+        .BodyAppendEnd => line_end(text, line)
+        .BodyFirstLine | .BodyLastLine => {
+            let destination: u64 = 0
+            if action == .BodyLastLine {
+                destination = line_start(text, text.len())
+            } else {
+                for _ in 1..std.num.max(count, 1) {
+                    let nl = text.find_from("\n", destination) catch { NotFound { .. } => break }
+                    destination = nl + 1
+                }
+            }
+            first_nonblank(text, destination)
+        }
+        .BodyNextWord | .BodyPreviousWord | .BodyWordEnd => {
+            for _ in 0..count {
+                let to = word_target(text, at, action)
+                if to == at { break }
+                at = to
+            }
+            at
+        }
+        _ => return false
+    }
+    editor.selected = .Body
+    editor.desired_column = keep
+    editor.caret = Selection { anchor: result, head: result }
+    true
+}

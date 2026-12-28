@@ -1,0 +1,77 @@
+namespace rune_mail.native
+
+priv fn signature_address(address: str) -> bool {
+    if !address.contains("@") || address.contains("\0") { return false }
+    for scalar in address.chars() {
+        if std.text.is_whitespace(scalar) { return false }
+    }
+    true
+}
+
+priv fn signature_table(source: str) -> rune_mail.keymap.TextTable fails { FileError } {
+    let table = rune_mail.keymap.text_table(source, "signatures") ?? fail FileError {}
+    let owners = Set.new<str>()
+    for entry in table.entries {
+        if !signature_address(entry.key) || entry.text.contains("\0") {
+            fail FileError {}
+        }
+        if !owners.insert(std.text.lower(entry.key)) { fail FileError {} }
+    }
+    table
+}
+
+priv fn sender_signature(source: str, owner: str) -> str {
+    if owner.is_empty() { return "" }
+    let table = signature_table(source) ?? return ""
+    let key = std.text.lower(owner)
+    for entry in table.entries {
+        if std.text.lower(entry.key) == key { return entry.text.clone() }
+    }
+    ""
+}
+
+priv fn edit_signature(source: str, owner: str, value: str) -> str fails { FileError } {
+    let table = signature_table(source)?
+    let key = std.text.lower(owner)
+    let encoded = std.json.encode(value)
+    for entry in table.entries {
+        if std.text.lower(entry.key) != key { continue }
+        if entry.text == value { return source.clone() }
+        let start = if value.is_empty() { entry.start } else { entry.value_start }
+        let replacement = if value.is_empty() { "" } else { encoded.clone() }
+        return "${source[0..start]}$replacement${source[entry.end..source.len()]}"
+    }
+    if value.is_empty() { return source.clone() }
+    let assignment = "${std.json.encode(key)} = $encoded\n"
+    if table.header_end is .Some(end) {
+        let newline = if source[0..end].ends_with("\n") { "" } else { "\n" }
+        return "${source[0..end]}$newline$assignment${source[end..source.len()]}"
+    }
+    let newline = if source.is_empty() || source.ends_with("\n") { "" } else { "\n" }
+    "$source$newline[signatures]\n$assignment"
+}
+
+priv fn insert_signature(mut editor: rune_mail.compose.Composer, app: App, owner: str, path: str) {
+    if path.is_empty() || owner.is_empty() { return }
+    let signature = sender_signature(app.preferences.source, owner)
+    if !signature.is_empty() { editor.insert_signature(signature) }
+}
+
+test "sender signatures keep other settings and quoted names intact" {
+    let source = "theme = \"light\"\n[signatures] # Mail\n'ALICE@example.invalid' = 'Old' # Keep\n'b@example.invalid' = 'Second'\n"
+    let text = "Regards,\nAndré \"A\""
+    let updated = edit_signature(source, "alice@example.invalid", text) ?? ""
+    assert sender_signature(updated, "ALICE@example.invalid") == text
+    assert updated.contains("# Keep")
+    let cleared = edit_signature(updated, "ALICE@example.invalid", "") ?? ""
+    assert sender_signature(cleared, "alice@example.invalid") == ""
+    assert sender_signature(cleared, "b@example.invalid") == "Second"
+    let added = edit_signature(cleared, "c@example.invalid", "Third") ?? ""
+    assert sender_signature(added, "c@example.invalid") == "Third"
+}
+
+test "ambiguous sender signatures fail closed" {
+    let source = "[signatures]\n'A@example.invalid' = 'A'\n'a@example.invalid' = 'B'\n"
+    assert sender_signature(source, "a@example.invalid") == ""
+    assert (try edit_signature(source, "a@example.invalid", "New")).is_err()
+}

@@ -1,0 +1,153 @@
+namespace rmail
+
+
+priv fn print_line(value: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$value\n")?
+}
+
+priv fn display_date(ms: i64) -> str needs { std.sys.Clock } {
+    if ms > std.i64.MAX / 1000000 || ms < std.i64.MIN / 1000000 { return "" }
+    let date = std.time.local(std.time.Timestamp { ns: ms * 1000000 }) ?? return ""
+    std.time.format_civil(date, "%Y-%m-%d %H:%M")
+}
+
+priv fn print_summary(row: mail.ThreadSummary) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let unread = if row.unread_count > 0 { "*" } else { " " }
+    let sender = ""
+    let length: u64 = 0
+    for scalar in row.senders.chars() {
+        if length == 24 { break }
+        std.text.push_char(mut sender, scalar)
+        length += 1
+    }
+    for _i in length..24 { sender.push(" ") }
+    let count = if row.message_count > 1 { " (${row.message_count})" } else { "" }
+    print_line("$unread ${display_date(row.last_date)}  $sender  ${row.subject}$count  [${row.id}]")?
+}
+
+priv fn database_path() -> str needs { std.sys.Env } fails { mail.Error } {
+    if std.sys.Env.var("RUNE_MAIL_DB") is .Some(value) { return value.clone() }
+    if mail.offline() { fail mail.Error.InvalidPath }
+    let home = std.sys.Env.var("HOME") ?? fail mail.Error.InvalidPath
+    "$home/Library/Application Support/rune-mail/mail.db"
+}
+
+priv fn local_thread(db: mail.Database, id: str) needs { mail.Sqlite, std.sys.Stdio, std.sys.Clock } fails { mail.Error, std.sys.IoError } {
+    let .Some(row) = mail.thread_summary(db, id)? else { fail mail.Error.InvalidData }
+    print_line("# ${row.subject}")?
+    for message in mail.thread(db, id)? {
+        print_line("\n--- ${message.from_addr} (${display_date(message.internal_date)})")?
+        if !message.to_addr.is_empty() { print_line("To: ${message.to_addr}")? }
+        if !message.cc_addr.is_empty() { print_line("Cc: ${message.cc_addr}")? }
+        if !message.attachment_names.is_empty() { print_line("Attachments: ${std.text.join(message.attachment_names, ", ")}")? }
+        if message.has_body {
+            let body = message.text ?? "(no text part)"
+            print_line("\n${body.trim()}")?
+        } else {
+            print_line("\n${message.snippet} (body not synced)")?
+        }
+    }
+}
+
+priv fn numeric_option(args: [str], flag: str, fallback: u32) -> u32 fails { mail.Error } {
+    if args.len == 0 { return fallback }
+    if args.len != 2 || args[0] != flag { fail mail.Error.InvalidData }
+    let value = std.num.parse_u64(args[1]) ?? fail mail.Error.InvalidData
+    if value > std.u32.MAX.to_u64() { fail mail.Error.InvalidData }
+    value.to_u32()
+}
+
+priv fn run(args: [str]) needs { std.sys.Host, mail.Sqlite, mail.Network, mail.LoginPlatform } fails { mail.Error, mail.NetworkError, std.sys.IoError } {
+    let mode = args[0]
+    let path = database_path()?
+    if mode == "login" {
+        let additional = args.len == 2 && args[1] == "--additional"
+        if args.len != 1 && !additional { fail mail.Error.InvalidData }
+        if mail.offline() { fail mail.NetworkError.Offline }
+        if additional {
+            print_line(mail.login_additional(path)?)?
+            return
+        }
+        let local_parent: Option<str> = try std.path.parent(path)
+        if local_parent is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
+        print_line("Opening the browser to authorize rune-mail...")?
+        let email = mail.login(path)?
+        print_line("Logged in as $email. Refresh token saved in the Keychain.")?
+        return
+    }
+    if mode == "logout" {
+        if args.len != 1 { fail mail.Error.InvalidData }
+        mail.logout(path)?
+        print_line("Removed the mailbox refresh token from the Keychain.")?
+        return
+    }
+    if mode == "sync" {
+        let watch = args.len > 1 && args[1] == "--watch"
+        let offset: u64 = if watch { 2 } else { 1 }
+        let days = numeric_option(args[offset..args.len], "--days", 30)?
+        if mail.offline() { fail mail.NetworkError.Offline }
+        if watch {
+            mail.sync_watch(path, days)?
+            return
+        }
+        let report = mail.sync_once(path, days)?
+        print_line("sync done: ${report.changed_threads} threads changed")?
+        return
+    }
+    if mode == "fetch-body" {
+        if args.len != 2 || args[1].is_empty() { fail mail.Error.InvalidData }
+        mail.fetch_body(path, args[1])?
+        return
+    }
+    if mode == "search" && args.len > 1 && args[1] == "--online" {
+        if args.len != 3 { fail mail.Error.InvalidData }
+        print_line(std.json.encode(mail.online_search(path, args[2])?))?
+        return
+    }
+    let db = mail.open(path)?
+    defer mail.close(move db)
+    match mode {
+        "inbox" => {
+            let limit = numeric_option(args[1..args.len], "--limit", 30)?
+            for row in mail.list(db, "INBOX", limit.to_u64(), 0)? { print_summary(row)? }
+        }
+        "thread" => {
+            if args.len != 2 { fail mail.Error.InvalidData }
+            local_thread(db, args[1])?
+        }
+        "search" => {
+            let first: u64 = if args.len > 1 && args[1] == "--" { 2 } else { 1 }
+            if args.len <= first { fail mail.Error.InvalidData }
+            let terms = Vec.new<str>()
+            for i in first..args.len { terms.push(args[i].clone()) }
+            let query = std.text.join(terms, " ")
+            for hit in mail.search(db, query, 50)? {
+                print_summary(hit.thread)?
+                print_line("      ${hit.excerpt.replace("\n", " ")}")?
+            }
+        }
+        _ => fail mail.Error.InvalidData
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, mail.Sqlite, mail.Network, mail.LoginPlatform } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+            print_line("Usage: rmail <login|logout|sync|inbox|thread|search>") catch { std.sys.IoError { .. } => return 1 }
+            return if args.is_empty() { 2 } else { 0 }
+        }
+        run(args) catch {
+            mail.Error.InvalidData => { std.sys.Stdio.eprintln("error: invalid input or unreadable mail data"); return 2 }
+            mail.NetworkError.Offline => { std.sys.Stdio.eprintln("error: offline mode"); return 1 }
+            mail.NetworkError.Keychain => { std.sys.Stdio.eprintln("error: refresh token unavailable; run rmail login"); return 1 }
+            mail.NetworkError.MissingAccount => { std.sys.Stdio.eprintln("error: not logged in; run rmail login"); return 1 }
+            mail.NetworkError.AccountMismatch => { std.sys.Stdio.eprintln("error: Gmail account does not match local cache"); return 1 }
+            mail.NetworkError.MissingClientSecret => { std.sys.Stdio.eprintln("error: desktop client secret unavailable"); return 1 }
+            mail.NetworkError.Status { code } => { std.sys.Stdio.eprintln("error: HTTP $code"); return 1 }
+            std.sys.IoError { .. } => { return 1 }
+            _ => { std.sys.Stdio.eprintln("error: mailbox operation failed"); return 1 }
+        }
+        0
+    }
+}

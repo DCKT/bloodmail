@@ -1,0 +1,108 @@
+namespace mail
+
+test "mismatched and blank draft identities never enter delivery" {
+    provide { Sqlite } {
+        let db = open_flags(":memory:", 6, 0)?
+        defer close(move db)
+        migrate(db)?
+        let item = Draft { id: "local", body: "outgoing" }
+        queue_send(db, item, 0, "25", 1000)?
+        run(db, "UPDATE drafts SET id = 'different'", [])?
+        assert (try claim_draft(db, 1000)).is_err()
+        run(db, "UPDATE drafts SET id = 'local', remote_id = '  '", [])?
+        assert (try claim_draft(db, 1000)).is_err()
+        assert outbox_status(db, "25")? is .Some(.Pending)
+        run(db, "UPDATE drafts SET remote_id = 'remote'", [])?
+        assert claim_draft(db, 1000)?.is_some()
+    }
+}
+
+test "a create interrupted after queuing a send holds the latest snapshot" {
+    provide { Sqlite } {
+        let db = open_flags(":memory:", 6, 0)?
+        defer close(move db)
+        migrate(db)?
+        let draft = Draft { id: "local", body: "before" }
+        save_draft(db, draft, 0)?
+        let .Some(work) = claim_draft(db, 2000)? else { assert false
+            return }
+        assert work.remote.is_none()
+        assert work.send.is_none()
+        draft.body = "after"
+        queue_send(db, draft, 2050, "18446744073709551616", 2100)?
+        assert claim_draft(db, 10000)?.is_none()
+        settle_draft(db, draft.id, false)?
+        let status = outbox_status(db, "18446744073709551616")?
+        assert status is .Some(.Uncertain { reason: _ })
+        assert outbox(db)?[0].draft.body == "after"
+        assert (try save_draft(db, draft, 10500)).is_err()
+        let held = held_drafts(db)?
+        assert held.len() == 1
+        assert held[0].message_id.is_empty()
+        assert !resolve_held(db, draft.id, held[0].revision - 1, false)?
+        assert resolve_held(db, draft.id, held[0].revision, true)?
+        assert held_drafts(db)?.is_empty()
+        assert outbox(db)?.is_empty()
+        let .Some(restored) = mail.draft(db, draft.id)? else { assert false
+            return }
+        assert restored.body == "after"
+    }
+}
+
+test "uncertain delivery exposes its message ID and requires the current revision" {
+    provide { Sqlite } {
+        let db = open_flags(":memory:", 6, 0)?
+        defer close(move db)
+        migrate(db)?
+        let item = Draft { id: "local", body: "outgoing" }
+        queue_send(db, item, 0, "25", 1000)?
+        let .Some(work) = claim_draft(db, 1000)? else { assert false
+            return }
+        finish_draft(db, work, .Uncertain, 1001)?
+        let held = held_drafts(db)?
+        assert held[0].message_id == "<00000000000000000000000000000019@rune-mail.local>"
+        assert !resolve_held(db, item.id, held[0].revision + 1, true)?
+        assert resolve_held(db, item.id, held[0].revision, false)?
+        assert outbox(db)?.is_empty()
+    }
+}
+
+test "a create acknowledgement preserves later edits and attaches the remote ID" {
+    provide { Sqlite } {
+        let db = open_flags(":memory:", 6, 0)?
+        defer close(move db)
+        migrate(db)?
+        let draft = Draft { id: "local", body: "before" }
+        save_draft(db, draft, 0)?
+        let .Some(work) = claim_draft(db, 2000)? else { assert false
+            return }
+        draft.body = "after"
+        save_draft(db, draft, 2050)?
+        finish_draft(db, work, .Uploaded { remote: "remote-draft", message: "remote-message" }, 2100)?
+        assert claim_draft(db, 4049)?.is_none()
+        let .Some(latest) = claim_draft(db, 4050)? else { assert false
+            return }
+        assert latest.remote == .Some("remote-draft")
+        assert latest.draft.body == "after"
+    }
+}
+
+test "upgrading a v5 cache preserves a queued 128-bit send ID and its deadline" {
+    provide { Sqlite } {
+        let db = open_flags(":memory:", 6, 0)?
+        defer close(move db)
+        for version in 1..=5 { apply_migration(db, version.to_i64())? }
+        let item = Draft { id: "before-v6", body: "earlier snapshot" }
+        run(db, "INSERT INTO drafts(id, content, updated_at, state, due, send_id, send_at)
+            VALUES (?, ?, 105, 'send', 17000, ?, 17000)",
+            [.Text(item.id.clone()), .Text(std.json.encode(item)), .Text("340282366920938463463374607431768211455")])?
+        migrate(db)?
+        assert schema_version(db)? == 6
+        assert claim_draft(db, 16999)?.is_none()
+        let .Some(work) = claim_draft(db, 17000)? else { assert false
+            return }
+        assert work.send == .Some(("340282366920938463463374607431768211455", 17000))
+        assert work.draft.body == "earlier snapshot"
+        assert !cancel_send(db, "340282366920938463463374607431768211455", 16900, 17500)?
+    }
+}

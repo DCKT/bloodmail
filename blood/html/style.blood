@@ -1,0 +1,81 @@
+namespace rune_mail.html
+
+priv fn safe_css_chars(value: str, extra: str) -> bool {
+    for scalar in value.chars() {
+        if (scalar >= 'a' && scalar <= 'z') || (scalar >= 'A' && scalar <= 'Z') ||
+            (scalar >= '0' && scalar <= '9') || scalar == ' ' || scalar == '\n' || scalar == '\t' || scalar == '\r' { continue }
+        if scalar >= 128 || !extra.contains(std.text.from_scalar(scalar)) { return false }
+    }
+    true
+}
+
+priv fn safe_property(name: str) -> bool {
+    let properties = "|background|background-color|border|border-bottom|border-collapse|border-color|border-left|border-radius|border-right|border-spacing|border-style|border-top|border-width|box-sizing|clear|color|color-scheme|display|float|font|font-family|font-size|font-style|font-weight|height|letter-spacing|line-height|margin|margin-bottom|margin-left|margin-right|margin-top|max-height|max-width|min-height|min-width|opacity|overflow|overflow-wrap|padding|padding-bottom|padding-left|padding-right|padding-top|table-layout|text-align|text-decoration|text-indent|text-transform|vertical-align|white-space|width|word-break|"
+    !name.is_empty() && safe_css_chars(name, "-") && properties.contains("|$name|")
+}
+
+priv fn scrub_style(css: str) -> str {
+    if css.len() > 32768 { return "" }
+    let safe = ""
+    for declaration in css.split(";") {
+        let colon = declaration.find(":") catch { NotFound { .. } => continue }
+        let property = std.text.lower(declaration[0..colon].trim())
+        let value = declaration[colon + 1..declaration.len()].trim()
+        if !safe_property(property) || value.is_empty() || !safe_css_chars(value, "#.,%+-!\"'") { continue }
+        safe.push("$property:$value;")
+    }
+    safe
+}
+
+priv fn rewrite_selector(raw: str) -> str {
+    let selector = raw.trim()
+    if selector.is_empty() || !safe_css_chars(selector, "#.-_>+~*:,()") { return "" }
+    let first = selector.find(" ") ?? selector.len()
+    let head = selector[0..first]
+    if head == "body" || head == "html" || head == ":root" { return ".rm-email${selector[first..selector.len()]}" }
+    if selector.starts_with("body.") || selector.starts_with("body>") || selector.starts_with("body#") {
+        return ".rm-email${selector[4..selector.len()]}"
+    }
+    if selector.contains(":host") || selector.contains("::part") || selector.contains("::slotted") || selector.contains(".rm-") { return "" }
+    selector.clone()
+}
+
+priv fn style_rules(css: str, depth: u64) -> str {
+    if depth > 2 || css.len() > 65536 { return "" }
+    let safe = ""
+    let start: u64 = 0
+    while start < css.len() {
+        let open = css.find_from("{", start) catch { NotFound { .. } => break }
+        let end = open + 1
+        let level: u64 = 1
+        while end < css.len() && level != 0 {
+            match css.byte(end) {
+                123 => level += 1
+                125 => level -= 1
+                _ => ()
+            }
+            end += 1
+        }
+        if level != 0 { break }
+        let prelude = css[start..open].trim()
+        let body = css[open + 1..end - 1]
+        start = end
+        if prelude.starts_with("@media ") {
+            let query = prelude[7..prelude.len()].trim()
+            if safe_css_chars(query, "():-.,") {
+                let content = style_rules(body, depth + 1)
+                if !content.is_empty() { safe.push("@media $query{$content}") }
+            }
+            continue
+        }
+        let declarations = scrub_style(body)
+        if declarations.is_empty() { continue }
+        let selectors: Vec<str> = []
+        for part in prelude.split(",") {
+            let selector = rewrite_selector(part)
+            if !selector.is_empty() { selectors.push(move selector) }
+        }
+        if !selectors.is_empty() { safe.push("${std.text.join(selectors, ",") }{$declarations}") }
+    }
+    safe
+}

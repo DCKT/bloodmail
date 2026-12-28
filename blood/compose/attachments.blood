@@ -1,0 +1,85 @@
+namespace rune_mail.compose
+
+pub struct Attachment {
+    pub filename: str
+    pub content_type: str
+    pub bytes: Vec<u8>
+}
+
+pub struct ComposeError {
+    pub message: str
+}
+
+pub fn attachment_name(filename: str) -> str fails { ComposeError } {
+    let name = ""
+    for scalar in filename.chars() {
+        let c: u32 = scalar
+        if is_control(c) || c == '/' || c == '\\' || c == ':' ||
+            (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297) ||
+            c == 8206 || c == 8207 || c == 8232 || c == 8233 {
+            name.push("_")
+        } else {
+            std.text.push_char(mut name, scalar)
+        }
+    }
+    let from = name.len()
+    let last: u64 = 0
+    let at: u64 = 0
+    for scalar in name.chars() {
+        let next = at + std.text.decode_char(name, at).len
+        if scalar != '.' && !std.text.is_whitespace(scalar) {
+            if last == 0 { from = at }
+            last = next
+        }
+        at = next
+    }
+    if last == 0 { return "attachment" }
+    let sanitized = name[from..last]
+    if sanitized == "(unnamed)" { return "attachment" }
+    if sanitized.len() > 255 { fail ComposeError { message: "Attachment filename too long" } }
+    sanitized.clone()
+}
+
+priv const MAX_FILES: u64 = 100
+priv const MAX_BYTES: u64 = 20971520
+
+priv fn remaining_bytes(files: [Attachment]) -> u64 fails { ComposeError } {
+    if files.len > MAX_FILES { fail ComposeError { message: "Too many attachments (limit 100)" } }
+    let remaining = MAX_BYTES
+    for file in files {
+        if file.bytes.len() > remaining {
+            fail ComposeError { message: "Attachments exceed 20 MiB combined" }
+        }
+        remaining -= file.bytes.len()
+        let _ = attachment_name(file.filename)?
+    }
+    remaining
+}
+
+pub fn check_attachments(files: [Attachment]) fails { ComposeError } {
+    let _ = remaining_bytes(files)?
+}
+
+pub fn Composer.add_attachments(mut editor: Composer, files: [Attachment]) fails { ComposeError } {
+    let remaining = remaining_bytes(editor.draft.attachments)?
+    if files.len > MAX_FILES - editor.draft.attachments.len() {
+        fail ComposeError { message: "Too many attachments (limit 100)" }
+    }
+    if MAX_BYTES - remaining_bytes(files)? > remaining {
+        fail ComposeError { message: "Attachments exceed 20 MiB combined" }
+    }
+    for file in files {
+        editor.draft.attachments.push(Attachment {
+            filename: attachment_name(file.filename)?,
+            content_type: "application/octet-stream",
+            bytes: file.bytes.clone(),
+        })
+    }
+    if !files.is_empty() { editor.dirty = true }
+}
+
+pub fn Composer.remove_attachment(mut editor: Composer, index: u64) -> bool {
+    let _removed = editor.draft.attachments.remove(index) catch { NotFound { .. } => return false }
+    editor.dirty = true
+    true
+}

@@ -1,0 +1,65 @@
+namespace rune_mail.native
+
+@derive(std.Json)
+pub struct ViewRow {
+    pub owner: str = ""
+    pub id: str
+    pub sender: str
+    pub subject: str
+    pub snippet: str
+    pub date: str = ""
+    pub section: str = ""
+    pub sections: u64 = 0
+    pub initials: str = ""
+    pub avatar_top: u32 = 0
+    pub avatar_bottom: u32 = 0
+    pub index: u64 = 0
+    pub unread: bool = false
+    pub marked: bool = false
+    pub in_visual: bool = false
+}
+
+@derive(std.Json)
+pub struct Element {
+    pub key: str
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct ViewControl {
+    pub action: str
+    pub title: str
+    pub secondary: str = ""
+}
+
+@derive(std.Json)
+pub struct View {
+    pub pane: str
+    pub title: str
+    pub overlay: str
+    pub mode: str
+    pub pending: str
+    pub status: str
+    pub total: u64
+    pub section_total: u64
+    pub position: str
+    pub notice: str
+    pub dark: bool
+    pub compact: bool
+    pub selection: u64
+    pub rows: Vec<ViewRow>
+    pub elements: Vec<Element>
+    pub document: str
+    pub restore_list_offset: bool = false
+    pub settings: Option<SettingsView> = .None
+    pub reveal_selection: bool
+    pub overlay_selection: Option<u64>
+    pub controls: Vec<ViewControl>
+    pub initials: bool
+    pub accent: str
+    pub form: Option<Form>
+    pub message_index: u64
+    pub owner: str = ""
+    pub live: bool = false
+    pub remote_images: bool
+}

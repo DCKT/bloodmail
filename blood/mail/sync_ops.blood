@@ -1,0 +1,119 @@
+namespace mail
+
+@derive(std.Json)
+priv struct LabelChange {
+    @std.Json(omit_empty) addLabelIds: Vec<str> = []
+    @std.Json(omit_empty) removeLabelIds: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct BatchChange {
+    ids: Vec<str>
+    addLabelIds: Vec<str>
+    removeLabelIds: Vec<str>
+}
+
+priv struct OpRequest {
+    route: str
+    body: str
+    target: Option<str> = .None
+    thread_scope: bool = false
+}
+
+priv fn op_request(op: PendingOp) -> OpRequest fails { NetworkError } {
+    let thread = "threads/${url_component(op.thread_id)}"
+    let delta = if op.kind == "modify_messages" { LabelDelta { adds: op.adds.clone(), removes: op.removes.clone() } }
+        else { op_delta(op.kind, op.label) ?? fail NetworkError.InvalidAction }
+    let body = std.json.encode(LabelChange { addLabelIds: delta.adds.clone(), removeLabelIds: delta.removes.clone() })
+    if op.kind == "trash" || op.kind == "untrash" || op.kind == "spam" || op.kind == "not_spam" {
+        let suffix = if op.kind == "trash" || op.kind == "untrash" { op.kind.clone() } else { "modify" }
+        return OpRequest { route: "$thread/$suffix", body: if suffix == "modify" { body.clone() } else { "" }, thread_scope: true }
+    }
+    if op.kind == "star" || op.kind == "unread" {
+        let .Some(target) = op.target else { fail NetworkError.InvalidAction }
+        return OpRequest { route: "messages/${url_component(target)}/modify", body, target: .Some(target.clone()) }
+    }
+    let ids = Vec.new<str>()
+    for message in op.messages { ids.push(message.id.clone()) }
+    let batch = std.json.encode(BatchChange { ids, addLabelIds: delta.adds.clone(), removeLabelIds: delta.removes.clone() })
+    OpRequest { route: "messages/batchModify", body: batch }
+}
+
+priv fn decode_op_response(op: PendingOp, request: OpRequest, response: HttpResponse) -> (Vec<MessageLabels>, Option<str>) fails { NetworkError } {
+    if response.status < 200 || response.status >= 300 { fail NetworkError.Status { code: response.status } }
+    // A successful HTTP status means the edit happened even if response metadata was unavailable.
+    if request.thread_scope {
+        let decoded: Option<GmailThread> = try std.json.decode<GmailThread>(response.body)
+        if decoded is .Some(thread) {
+            if thread.id == op.thread_id { return (response_labels(thread), thread.historyId.clone()) }
+        }
+    }
+    if request.target is .Some(target) {
+        let decoded: Option<GmailMessage> = try std.json.decode<GmailMessage>(response.body)
+        if decoded is .Some(message) {
+            if message.id == target && message.threadId == op.thread_id {
+                return ([MessageLabels { id: target.clone(), labels: message.labelIds.clone() }], .None)
+            }
+        }
+    }
+    ([], .None)
+}
+
+priv fn op_outcome(token: str, op: PendingOp) -> (Vec<MessageLabels>, Option<str>) needs { Network } fails { NetworkError } {
+    let request = op_request(op)?
+    let response = gmail_request(token, "POST", request.route, [], request.body)?
+    decode_op_response(op, request, response)?
+}
+
+priv fn response_labels(thread: GmailThread) -> Vec<MessageLabels> {
+    let labels = Vec.new<MessageLabels>()
+    for message in thread.messages {
+        if message.threadId == thread.id {
+            labels.push(MessageLabels { id: message.id.clone(), labels: message.labelIds.clone() })
+        }
+    }
+    labels
+}
+
+priv fn claim_op(path: str) -> Option<PendingOp> needs { Sqlite, std.sys.Clock } fails { Error } {
+    let db = sync_writer(path)?
+    defer close(move db)
+    let .Some(op) = next_pending(db, now_ms())? else { return .None }
+    if !mark_in_flight(db, op.id)? { return .None }
+    .Some(op)
+}
+
+priv fn should_retry(error: NetworkError) -> bool {
+    match error {
+        .Transport => true
+        .Status { code } => code == 403 || code == 408 || code == 429 || code >= 500
+        _ => false
+    }
+}
+
+priv fn apply_remote_op(path: str, token: str, op: PendingOp) needs { Sqlite, std.sys.Clock, Network } fails { Error, NetworkError } {
+    let result = try op_outcome(token, op)
+    let db = sync_writer(path)?
+    defer close(move db)
+    match result {
+        .Ok((labels, history)) => confirm_op(db, op, labels, history)?
+        .Err(NetworkError.Status { code }) if code == 404 => moot_op(db, op)?
+        .Err(NetworkError.Status { code }) if code == 401 => {
+            run(db, "UPDATE pending_ops SET state = 'queued' WHERE id = ? AND state = 'in_flight'", [.Int(op.id)])?
+            fail NetworkError.Status { code }
+        }
+        .Err(error) if op.attempts < 9 && should_retry(error) => {
+            let streak = std.num.min(op.attempts, 6)
+            retry_op(db, op.id, now_ms() + 500 * (1i64 << streak.to_i64()))?
+        }
+        .Err(_) => fail_op(db, op)?
+    }
+}
+
+priv fn drain_actions(path: str, token: str) needs { Sqlite, std.sys.Clock, Network } fails { Error, NetworkError } {
+    for _i in 0..50 {
+        let .Some(op) = claim_op(path)? else { return }
+        apply_remote_op(path, token, op)?
+        std.time.sleep(std.time.nanos(100000000))
+    }
+}

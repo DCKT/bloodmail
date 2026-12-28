@@ -1,0 +1,328 @@
+namespace mail
+
+// The six shipped SQL migrations match the Rust store; append later versions here.
+priv const SCHEMA_V1: str = """
+    CREATE TABLE labels (
+        id   TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE threads (
+        id            TEXT PRIMARY KEY,
+        subject       TEXT NOT NULL DEFAULT '',
+        snippet       TEXT NOT NULL DEFAULT '',
+        senders       TEXT NOT NULL DEFAULT '',
+        last_date     INTEGER NOT NULL DEFAULT 0,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        unread_count  INTEGER NOT NULL DEFAULT 0,
+        history_id    TEXT
+    );
+    -- seq is the stable rowid shared with the fts table.
+    CREATE TABLE messages (
+        seq           INTEGER PRIMARY KEY,
+        id            TEXT NOT NULL UNIQUE,
+        thread_id     TEXT NOT NULL,
+        internal_date INTEGER NOT NULL DEFAULT 0,
+        snippet       TEXT NOT NULL DEFAULT '',
+        subject       TEXT NOT NULL DEFAULT '',
+        from_addr     TEXT NOT NULL DEFAULT '',
+        to_addr       TEXT NOT NULL DEFAULT '',
+        cc_addr       TEXT NOT NULL DEFAULT '',
+        date_header   TEXT NOT NULL DEFAULT '',
+        -- 0 = body not stored yet; 1 = stored (or deliberately empty)
+        body_state    INTEGER NOT NULL DEFAULT 0,
+        body_failures INTEGER NOT NULL DEFAULT 0,
+        -- unix seconds; failed bodies are retried with exponential backoff
+        body_next_at  INTEGER NOT NULL DEFAULT 0,
+        -- rowid of this message in fts: newest message = largest key
+        fts_key       INTEGER
+    );
+    CREATE UNIQUE INDEX messages_fts_key ON messages(fts_key);
+    CREATE INDEX messages_thread ON messages(thread_id, internal_date);
+    CREATE INDEX messages_pending ON messages(internal_date DESC) WHERE body_state = 0;
+    CREATE TABLE message_labels (
+        message_id TEXT NOT NULL,
+        label_id   TEXT NOT NULL,
+        PRIMARY KEY (message_id, label_id)
+    ) WITHOUT ROWID;
+    -- Denormalised membership so a label listing is one index range scan.
+    CREATE TABLE thread_labels (
+        label_id  TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        last_date INTEGER NOT NULL,
+        PRIMARY KEY (label_id, thread_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX thread_labels_date ON thread_labels(label_id, last_date DESC, thread_id DESC);
+    CREATE TABLE bodies (
+        message_id       TEXT PRIMARY KEY,
+        text             TEXT,
+        html_unsanitized TEXT,
+        raw              BLOB,
+        attachment_names TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE sync_state (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE VIRTUAL TABLE fts USING fts5(
+        subject, sender, recipients, body,
+        tokenize = 'unicode61 remove_diacritics 2',
+        prefix = '3 4'
+    );
+"""
+
+priv const SCHEMA_V2: str = """
+    CREATE TABLE pending_ops (
+        id         INTEGER PRIMARY KEY,
+        group_id   INTEGER NOT NULL,
+        -- "archive" | "move_to_inbox" | "trash" | "untrash" | "star" |
+        -- "unstar" | "read" | "unread" | "add_label" | "remove_label" |
+        -- "restore"
+        kind       TEXT NOT NULL,
+        thread_id  TEXT NOT NULL,
+        -- message id for star/unread: the thread's last message at apply time
+        target_id  TEXT,
+        -- label id for add_label/remove_label
+        label      TEXT,
+        messages   TEXT NOT NULL DEFAULT '[]',
+        -- 1 while the request is in flight. Cleared on retryable failure and
+        -- at startup: a crashed flight simply re-sends (all sends are
+        -- idempotent). Kept on success until sync sees the effect, so undo
+        -- can still invert a confirmed op.
+        sent       INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX pending_ops_group ON pending_ops(group_id);
+    -- the sender scans for the head (lowest unsent id per thread)
+    CREATE INDEX pending_ops_head ON pending_ops(sent, id);
+    CREATE INDEX pending_ops_thread ON pending_ops(thread_id, id);
+"""
+
+priv const SCHEMA_V3: str = """
+    CREATE TABLE pending_ops_v3 (
+        id         INTEGER PRIMARY KEY,
+        group_id   INTEGER NOT NULL,
+        kind       TEXT NOT NULL,
+        thread_id  TEXT NOT NULL,
+        -- message id for star/unread: the thread's last visible message
+        target_id  TEXT,
+        -- label id for add_label/remove_label
+        label      TEXT,
+        -- JSON [{"id","base":[labels]}]: the exact label set of each touched
+        -- message before the op, refreshed by every rebase, so a permanent
+        -- failure reverts to the newest known server state.
+        messages   TEXT NOT NULL DEFAULT '[]',
+        -- the per-message delta of modify_messages rows (undo inverses)
+        adds       TEXT NOT NULL DEFAULT '[]',
+        removes    TEXT NOT NULL DEFAULT '[]',
+        -- 'queued' | 'in_flight' | 'confirmed'
+        state      TEXT NOT NULL DEFAULT 'queued',
+        -- the confirmation's history id; threads.* responses carry it, the
+        -- others get the next sync pass's id. Confirmed rows drop when a
+        -- pass's history id has reached it; they are never re-sent or
+        -- re-applied over sync.
+        confirm_history_id INTEGER,
+        -- per-row scheduling: no thread's backoff blocks another's head
+        next_attempt_at    INTEGER NOT NULL DEFAULT 0,
+        attempts           INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO pending_ops_v3 (id, group_id, kind, thread_id, target_id, label, messages)
+        SELECT id, group_id, kind, thread_id, target_id, label, messages
+        FROM pending_ops;
+    DROP TABLE pending_ops;
+    ALTER TABLE pending_ops_v3 RENAME TO pending_ops;
+    CREATE INDEX pending_ops_group ON pending_ops(group_id);
+    -- the sender scans for the earliest due head row of any thread
+    CREATE INDEX pending_ops_head ON pending_ops(state, next_attempt_at, id);
+    CREATE INDEX pending_ops_thread ON pending_ops(thread_id, id);
+    -- one row per undo group: JSON [{"thread","messages":[{"id","added":[],
+    -- "removed":[]}]}], written at apply time, kept UNDO_WINDOW_MS.
+    CREATE TABLE undo_log (
+        group_id INTEGER PRIMARY KEY,
+        at_ms    INTEGER NOT NULL,
+        threads  TEXT NOT NULL DEFAULT '[]'
+    );
+"""
+
+priv const SCHEMA_V4: str = """
+    CREATE TABLE drafts (
+        id TEXT PRIMARY KEY,
+        content TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        remote_id TEXT UNIQUE,
+        remote_message TEXT,
+        revision INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL CHECK(state IN ('clean','dirty','delete','send','failed')),
+        due INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        send_id TEXT UNIQUE,
+        send_at INTEGER,
+        conflict INTEGER NOT NULL DEFAULT 0,
+        failure TEXT
+    );
+    CREATE INDEX drafts_due ON drafts(due) WHERE due IS NOT NULL;
+"""
+
+priv const SCHEMA_V5: str = """
+    CREATE TABLE pending_ops_v5 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        group_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        target_id TEXT,
+        label TEXT,
+        messages TEXT NOT NULL DEFAULT '[]',
+        adds TEXT NOT NULL DEFAULT '[]',
+        removes TEXT NOT NULL DEFAULT '[]',
+        state TEXT NOT NULL DEFAULT 'queued',
+        confirm_history_id INTEGER,
+        next_attempt_at INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        undo_of INTEGER
+    );
+    INSERT INTO pending_ops_v5
+        (id, group_id, kind, thread_id, target_id, label, messages, adds, removes,
+         state, confirm_history_id, next_attempt_at, attempts)
+        SELECT id, group_id, kind, thread_id, target_id, label, messages, adds, removes,
+               state, confirm_history_id, next_attempt_at, attempts
+        FROM pending_ops;
+    DROP TABLE pending_ops;
+    ALTER TABLE pending_ops_v5 RENAME TO pending_ops;
+    CREATE INDEX pending_ops_group ON pending_ops(group_id);
+    CREATE INDEX pending_ops_head ON pending_ops(state, next_attempt_at, id);
+    CREATE INDEX pending_ops_thread ON pending_ops(thread_id, id);
+    CREATE INDEX pending_ops_undo_of ON pending_ops(undo_of) WHERE undo_of IS NOT NULL;
+    CREATE TABLE undo_effects (
+        group_id INTEGER NOT NULL REFERENCES undo_log(group_id) ON DELETE CASCADE,
+        op_id INTEGER NOT NULL,
+        thread_id TEXT NOT NULL,
+        messages TEXT NOT NULL,
+        PRIMARY KEY (group_id, op_id)
+    );
+    CREATE INDEX undo_effects_thread ON undo_effects(thread_id);
+"""
+
+priv const SCHEMA_V6: str = """
+    ALTER TABLE drafts ADD COLUMN attempt TEXT CHECK(attempt IN ('send', 'create'));
+"""
+
+pub fn schema_version(db: Database) -> i64 needs { Sqlite } fails { Error } {
+    scalar(db, "PRAGMA user_version", [])?
+}
+
+priv fn migration(version: i64) -> str {
+    match version {
+        1 => SCHEMA_V1
+        2 => SCHEMA_V2
+        3 => SCHEMA_V3
+        4 => SCHEMA_V4
+        5 => SCHEMA_V5
+        6 => SCHEMA_V6
+        _ => ""
+    }
+}
+
+priv fn apply_migration(db: Database, version: i64) needs { Sqlite } fails { Error } {
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    batch(db, migration(version))?
+    if version == 5 { upgrade_pending_ops(db)? }
+    execute(db, "PRAGMA user_version = $version")?
+    execute(db, "COMMIT")?
+}
+
+priv fn migrate(db: Database) needs { Sqlite } fails { Error } {
+    let version = schema_version(db)?
+    if version > 6 { fail Error.SchemaTooNew { found: version } }
+    for next in (version + 1)..=6 { apply_migration(db, next)? }
+}
+
+/// The lock is shared with the Rust store. The database directory must exist.
+pub fn open_writer(path: str) -> Database needs { Sqlite } fails { Error } {
+    if path.is_empty() || path == ":memory:" { fail Error.InvalidPath }
+    let lock_file = provide { std.mem.Arena } {
+        let lock_path = std.ffi.CStr.from_str("$path.lock") catch { std.Malformed { .. } => fail Error.InvalidPath }
+        Sqlite.open_lock(lock_path, c"a")
+    }
+    if lock_file == 0 { fail Error.WriterLock }
+    if Sqlite.try_lock(Sqlite.lock_fd(lock_file), 6) != 0 {
+        let _ = Sqlite.close_lock(lock_file)
+        fail Error.WriterLock
+    }
+    let db = open_flags(path, 6, lock_file) catch {
+        err => {
+            let _ = Sqlite.close_lock(lock_file)
+            fail err
+        }
+    }
+    errdefer close(move db)
+    execute(db, "PRAGMA foreign_keys = ON")?
+    execute(db, "PRAGMA journal_mode = WAL")?
+    execute(db, "PRAGMA synchronous = NORMAL")?
+    migrate(db)?
+    move db
+}
+
+priv struct LegacyOp {
+    priv id: i64
+    priv kind: str
+    priv messages: str
+}
+
+priv fn legacy_rows(db: Database) -> Vec<LegacyOp> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT id, kind, messages FROM pending_ops ORDER BY id")?
+    defer finish(stmt)
+    let rows = Vec.new<LegacyOp>()
+    while step(stmt)? { rows.push(LegacyOp { id: Sqlite.column_int(stmt, 0), kind: text(stmt, 1)?, messages: text(stmt, 2)? }) }
+    rows
+}
+
+priv fn upgrade_pending_ops(db: Database) needs { Sqlite } fails { Error } {
+    execute(db, "DELETE FROM undo_log")?
+    if scalar(db, "SELECT EXISTS(SELECT 1 FROM pending_ops WHERE kind = 'restore')", [])? == 0 { return }
+    let rows = legacy_rows(db)?
+    execute(db, "UPDATE pending_ops SET id = -id")?
+    let next: i64 = 1
+    for row in rows {
+        if row.kind != "restore" {
+            run(db, "UPDATE pending_ops SET id = ?1 WHERE id = ?2", [.Int(next), .Int(-row.id)])?
+            next += 1
+            continue
+        }
+        let messages = decode_json<Vec<PendingMessage>>(row.messages)?
+        for message in messages {
+            let .Some(target) = message.target else { continue }
+            let adds = label_difference(target, message.base)
+            let removes = label_difference(message.base, target)
+            if adds.is_empty() && removes.is_empty() { continue }
+            let restored: Vec<PendingMessage> = [PendingMessage { id: message.id.clone(), base: message.base.clone(), target: .None }]
+            run(db, "INSERT INTO pending_ops(id, group_id, kind, thread_id, messages, adds, removes,
+                    state, confirm_history_id, next_attempt_at, attempts)
+                SELECT ?1, group_id, 'modify_messages', thread_id, ?2, ?3, ?4, state, confirm_history_id,
+                    next_attempt_at, attempts FROM pending_ops WHERE id = ?5",
+                [.Int(next), .Text(std.json.encode(restored)), .Text(std.json.encode(adds)),
+                    .Text(std.json.encode(removes)), .Int(-row.id)])?
+            next += 1
+        }
+        run(db, "DELETE FROM pending_ops WHERE id = ?", [.Int(-row.id)])?
+    }
+}
+
+priv fn label_difference(before: [str], after: [str]) -> Vec<str> {
+    let diff = Vec.new<str>()
+    for label in before {
+        if !has_label(after, label) && !diff.contains(label) { diff.push(label.clone()) }
+    }
+    diff.sort()
+    diff
+}
+
+priv fn decode_json<T: std.Json>(value: str) -> T fails { Error } {
+    std.json.decode<T>(value) catch { std.json.Bad { .. } => fail Error.InvalidData }
+}
+
+priv fn has_label(labels: [str], value: str) -> bool {
+    for label in labels {
+        if label == value { return true }
+    }
+    false
+}

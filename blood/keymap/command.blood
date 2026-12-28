@@ -1,0 +1,81 @@
+namespace rune_mail.keymap
+
+@derive(Eq, Show)
+pub enum Command {
+    Run(Action)
+    Label(str)
+    Move(str)
+    Search(str)
+    SetKeymap(Preset)
+    Quit
+}
+
+pub fn Command.names() -> Vec<str> {
+    ["archive", "trash", "label", "move", "search", "set keymap=vim", "set keymap=gmail",
+        "x", "wq", "w", "q", "q!", "help"]
+}
+
+priv fn bad_argument(name: str, reason: str) -> KeymapError {
+    KeymapError { message: "command \"$name\": $reason" }
+}
+
+priv fn trim_whitespace(text: str) -> str {
+    let first = text.len()
+    let last: u64 = 0
+    let offset: u64 = 0
+    for scalar in text.chars() {
+        if !std.text.is_whitespace(scalar) {
+            if last == 0 { first = offset }
+            last = offset + scalar_width(scalar)
+        }
+        offset += scalar_width(scalar)
+    }
+    if last == 0 { "" } else { text[first..last] }
+}
+
+priv fn command_argument(name: str, argument: str, what: str) -> str fails { KeymapError } {
+    if argument.is_empty() { fail bad_argument(name, "missing $what") }
+    argument.clone()
+}
+
+priv fn parse_setting(name: str, argument: str) -> Command fails { KeymapError } {
+    let equal = argument.find("=") catch {
+        NotFound { .. } => fail bad_argument(name, "expected key=value, e.g. set keymap=vim")
+    }
+    let key = trim_whitespace(argument[0..equal])
+    let value = trim_whitespace(argument[equal + 1..argument.len()])
+    if key != "keymap" { fail bad_argument(name, "unknown setting \"$key\"") }
+    let .Some(preset) = Preset.from_name(value) else {
+        fail bad_argument(name, "unknown keymap \"$value\" (expected vim or gmail)")
+    }
+    .SetKeymap(preset)
+}
+
+pub fn parse_command(input: str) -> Command fails { KeymapError } {
+    let trimmed = trim_whitespace(input)
+    let line = if trimmed.starts_with(":") { trim_whitespace(trimmed[1..trimmed.len()]) } else { move trimmed }
+    let split: u64 = 0
+    for scalar in line.chars() {
+        if std.text.is_whitespace(scalar) { break }
+        split += scalar_width(scalar)
+    }
+    let name = line[0..split]
+    let argument = trim_whitespace(line[split..line.len()]).clone()
+    let command = match name {
+        "" => fail KeymapError { message: "empty command" }
+        "label" => return .Label(command_argument(name, argument, "label name")?)
+        "move" => return .Move(command_argument(name, argument, "destination")?)
+        "search" => return .Search(command_argument(name, argument, "query")?)
+        "set" => return parse_setting(name, argument)?
+        "archive" => Command.Run(.Archive)
+        "trash" => Command.Run(.Trash)
+        "x" | "wq" => Command.Run(.Send)
+        "w" => Command.Run(.SaveDraft)
+        "q" => Command.Quit
+        "q!" => Command.Run(.Discard)
+        "help" => Command.Run(.Help)
+        _ => fail KeymapError { message: "unknown command \"$name\"" }
+    }
+    if !argument.is_empty() { fail bad_argument(name, "takes no arguments") }
+    command
+}

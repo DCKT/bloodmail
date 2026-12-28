@@ -1,0 +1,198 @@
+namespace mail
+
+@derive(std.Json)
+pub struct Mailbox {
+    pub name: Option<str> = .None
+    pub address: str
+}
+
+@derive(std.Json)
+pub enum DraftKind {
+    New
+    Reply { thread: str, message: str }
+    ReplyAll { thread: str, message: str }
+    Forward { thread: str, message: str }
+}
+
+@derive(Copy, std.Json)
+pub enum TextStyle { Bold, Italic, Underline }
+
+@derive(Copy, std.Json)
+pub struct FormatRange {
+    pub start: u64
+    pub end: u64
+    pub style: TextStyle
+}
+
+@derive(std.Json)
+pub struct Attachment {
+    pub name: str
+    /// Standard base64, matching the original cache representation.
+    pub bytes: str
+}
+
+@derive(std.Json)
+pub struct Draft {
+    pub id: str
+    pub kind: DraftKind = .New
+    pub to: Vec<Mailbox> = []
+    pub cc: Vec<Mailbox> = []
+    pub bcc: Vec<Mailbox> = []
+    pub subject: str = ""
+    pub body: str = ""
+    @std.Json(omit_empty) pub formatting: Vec<FormatRange> = []
+    pub attachments: Vec<Attachment> = []
+    pub updated_at: i64 = 0
+    pub in_reply_to: Option<str> = .None
+    pub references: Vec<str> = []
+    pub thread_id: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct QueuedSend {
+    pub id: str
+    pub send_at: i64
+    pub draft: Draft
+}
+
+pub enum OutboxStatus {
+    Pending
+    Sending
+    Uncertain { reason: str }
+}
+
+pub fn drafts(db: Database) -> Vec<Draft> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT content FROM drafts WHERE state NOT IN ('delete','send') ORDER BY updated_at DESC,id")?
+    defer finish(stmt)
+    let rows = Vec.new<Draft>()
+    while step(stmt)? { rows.push(decode_json<Draft>(text(stmt, 0)?)?) }
+    rows
+}
+
+pub fn draft(db: Database, id: str) -> Option<Draft> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT content FROM drafts WHERE id = ? AND state NOT IN ('delete','send')")?
+    defer finish(stmt)
+    bind_text(stmt, 1, id)?
+    if step(stmt)? { .Some(decode_json<Draft>(text(stmt, 0)?)?) } else { .None }
+}
+
+pub fn outbox(db: Database) -> Vec<QueuedSend> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT send_id,send_at,content FROM drafts WHERE state = 'send' ORDER BY send_at")?
+    defer finish(stmt)
+    let rows = Vec.new<QueuedSend>()
+    while step(stmt)? {
+        rows.push(QueuedSend {
+            id: text(stmt, 0)?
+            send_at: Sqlite.column_int(stmt, 1)
+            draft: decode_json<Draft>(text(stmt, 2)?)?
+        })
+    }
+    rows
+}
+
+pub fn outbox_status(db: Database, id: str) -> Option<OutboxStatus> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT attempt, due, failure FROM drafts WHERE state='send' AND send_id=?")?
+    defer finish(stmt)
+    bind_text(stmt, 1, id)?
+    if !step(stmt)? { return .None }
+    let attempt = optional_text(stmt, 0)?
+    if attempt.is_some() && Sqlite.column_type(stmt, 1) == 5 {
+        return .Some(.Uncertain { reason: text(stmt, 2)? })
+    }
+    if attempt == .Some("send") { .Some(.Sending) } else { .Some(.Pending) }
+}
+
+priv fn save_or_send(db: Database, draft: Draft, now: i64, send: Option<(str, i64)>) needs { Sqlite } fails { Error } {
+    let saved = draft.clone()
+    saved.updated_at = now
+    let state: str = "dirty"
+    let due = now + 2000
+    let id: Param = .Null
+    let at: Param = .Null
+    if send is .Some((number, send_at)) {
+        state = "send"
+        due = send_at
+        let _ = send_hex(number)?
+        id = .Text(number.clone())
+        at = .Int(send_at)
+    }
+    run(db, "INSERT INTO drafts(id,content,updated_at,state,due,send_id,send_at)
+        VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET content=excluded.content,
+        updated_at=excluded.updated_at,state=excluded.state,due=excluded.due,
+        send_id=excluded.send_id,send_at=excluded.send_at,attempts=0,failure=NULL,
+        revision=revision+1 WHERE state!='send' AND (attempt IS NULL OR due IS NOT NULL)",
+        [.Text(saved.id.clone()), .Text(std.json.encode(saved)), .Int(now), .Text(state), .Int(due), id, at])?
+    if Sqlite.changes(db.raw) == 0 { fail Error.DraftHeld }
+}
+
+pub fn save_draft(db: Database, draft: Draft, now: i64) needs { Sqlite } fails { Error } {
+    save_or_send(db, draft, now, .None)?
+}
+
+pub fn queue_send(db: Database, draft: Draft, now: i64, id: str, send_at: i64) needs { Sqlite } fails { Error } {
+    save_or_send(db, draft, now, .Some((id.clone(), send_at)))?
+}
+
+pub fn cancel_send(db: Database, id: str, requested_at: i64, now: i64) -> bool needs { Sqlite } fails { Error } {
+    run(db, "UPDATE drafts SET state='dirty',send_id=NULL,send_at=NULL,
+        due=CASE WHEN attempt='create' AND due IS NULL THEN NULL ELSE ?1 END,
+        revision=revision+1 WHERE send_id=?2 AND send_at>?3 AND attempt IS NOT 'send'",
+        [.Int(now + 2000), .Text(id.clone()), .Int(requested_at)])?
+    Sqlite.changes(db.raw) > 0
+}
+
+pub fn delete_draft(db: Database, id: str, now: i64) -> bool needs { Sqlite } fails { Error } {
+    run(db, "UPDATE drafts SET state='delete',due=?,revision=revision+1,
+        attempts=0 WHERE id=? AND state!='send' AND (attempt IS NULL OR due IS NOT NULL)",
+        [.Int(now + 2000), .Text(id.clone())])?
+    Sqlite.changes(db.raw) > 0
+}
+
+pub struct HeldDraft {
+    pub draft: Draft
+    pub message_id: str
+    pub revision: i64
+}
+
+pub fn held_drafts(db: Database) -> Vec<HeldDraft> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT content, CASE WHEN attempt='send' THEN send_id END, revision
+        FROM drafts WHERE attempt IS NOT NULL AND due IS NULL ORDER BY updated_at DESC,id")?
+    defer finish(stmt)
+    let rows = Vec.new<HeldDraft>()
+    while step(stmt)? {
+        let send = optional_text(stmt, 1)?
+        let message_id = if send is .Some(id) { "<${send_hex(id)?}@rune-mail.local>" } else { "" }
+        rows.push(HeldDraft {
+            draft: decode_json<Draft>(text(stmt, 0)?)?
+            message_id
+            revision: Sqlite.column_int(stmt, 2)
+        })
+    }
+    rows
+}
+
+pub fn resolve_held(db: Database, id: str, revision: i64, keep: bool) -> bool needs { Sqlite } fails { Error } {
+    let condition = "WHERE id=? AND revision=? AND attempt IS NOT NULL AND due IS NULL"
+    let sql = if keep {
+        "UPDATE drafts SET state='failed',attempt=NULL,attempts=0,remote_id=NULL,remote_message=NULL,
+        send_id=NULL,send_at=NULL,failure=NULL,revision=revision+1 $condition"
+    } else { "DELETE FROM drafts $condition" }
+    run(db, sql, [.Text(id.clone()), .Int(revision)])?
+    Sqlite.changes(db.raw) > 0
+}
+
+pub fn draft_conflict(db: Database, id: str) -> bool needs { Sqlite } fails { Error } {
+    scalar(db, "SELECT EXISTS(SELECT 1 FROM drafts WHERE id = ? AND conflict != 0)", [.Text(id.clone())])? != 0
+}
+
+pub fn draft_failure(db: Database, id: str) -> Option<str> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT failure FROM drafts WHERE id = ?")?
+    defer finish(stmt)
+    bind_text(stmt, 1, id)?
+    if step(stmt)? { optional_text(stmt, 0)? } else { .None }
+}
+
+pub fn draft_create_uncertain(db: Database, id: str) -> bool needs { Sqlite } fails { Error } {
+    scalar(db, "SELECT EXISTS(SELECT 1 FROM drafts WHERE id=? AND state NOT IN ('delete','send')
+        AND attempt='create' AND due IS NULL)", [.Text(id.clone())])? != 0
+}

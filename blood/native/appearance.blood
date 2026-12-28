@@ -1,0 +1,145 @@
+namespace rune_mail.native
+
+pub fn civil_time(ms: i64) -> std.time.DateTime needs { std.sys.Clock } {
+    let bounded = std.num.clamp(ms, std.i64.MIN / 1000000, std.i64.MAX / 1000000)
+    let timestamp = std.time.Timestamp { ns: bounded * 1000000 }
+    std.time.local(timestamp) ?? std.time.utc(timestamp)
+}
+
+priv fn weekday_offset(weekday: std.time.Weekday) -> i64 {
+    match weekday {
+        .Mon => 0, .Tue => 1, .Wed => 2, .Thu => 3, .Fri => 4, .Sat => 5, .Sun => 6,
+    }
+}
+
+priv fn monday(date: std.time.Date) -> std.time.Date {
+    std.time.add_days(date, -weekday_offset(std.time.weekday(date)))
+}
+
+pub fn section_title(date: std.time.Date, today: std.time.Date) -> str {
+    if date == today { return "Today" }
+    let week = monday(date)
+    let days = std.time.days_from_civil(monday(today)) - std.time.days_from_civil(week)
+    if days == 0 { return "This week" }
+    if days == 7 { return "Last week" }
+    let month = std.time.month_short(week.month)
+    let day = std.time.days_from_civil(week) - std.time.days_from_civil(std.time.Date { year: week.year, month: week.month, day: 1 }) + 1
+    if week.year == today.year { "Week of $day $month" }
+    else { "Week of $day $month ${week.year}" }
+}
+
+pub fn relative_date(date: std.time.DateTime, now: std.time.DateTime) -> str {
+    let days = std.time.days_from_civil(now.date) - std.time.days_from_civil(date.date)
+    if days <= 0 { return std.time.format_civil(date, "%H:%M") }
+    if days == 1 { return "Yesterday" }
+    if days <= 6 { return std.time.weekday_short(std.time.weekday(date.date)) }
+    let month = std.time.month_short(date.date.month)
+    let day = std.time.days_from_civil(date.date) - std.time.days_from_civil(std.time.Date { year: date.date.year, month: date.date.month, day: 1 }) + 1
+    if date.date.year == now.date.year { "$day $month" }
+    else { "$day $month ${date.date.year}" }
+}
+
+priv fn prefix(text: str, separator: str) -> str {
+    let end = text.find(separator) ?? text.len()
+    text[0..end].clone()
+}
+
+priv fn avatar_source(name: str) -> str {
+    let at = name.find("@") ?? name.len()
+    if at == name.len() { return name.clone() }
+    let local = prefix(name[0..at], "+")
+    if local.contains(" ") { return name.clone() }
+    let roles: Vec<str> = ["contact", "hello", "info", "no-reply", "noreply", "notifications", "orders", "service", "support"]
+    if !roles.contains(std.text.lower(local)) { return local }
+    let domain = name[at + 1..name.len()]
+    if domain.starts_with("www.") { prefix(domain[4..domain.len()], ".") }
+    else { prefix(domain, ".") }
+}
+
+pub fn avatar(senders: str) -> (str, u32, u32) {
+    let name = prefix(prefix(senders, ", ").trim(), " (")
+    let source = avatar_source(name)
+    let first = ""
+    let last = ""
+    let start = true
+    for scalar in source.chars() {
+        if std.text.is_alphanumeric(scalar) {
+            if start {
+                let upper = std.text.from_scalar(std.text.upper_char(scalar))
+                if first.is_empty() { first = upper } else { last = upper }
+            }
+            start = false
+        } else {
+            start = true
+        }
+    }
+    let hash: u32 = 0x811c9dc5
+    for scalar in std.text.lower(name).chars() {
+        hash = std.u32.wrapping_mul(hash ^ scalar, 0x01000193)
+    }
+    let palettes: Vec<(u32, u32)> = [
+        (0x35588e, 0x22355f), (0x28716c, 0x184849), (0x685391, 0x44325f), (0x8c4d66, 0x5e304c),
+        (0x8c5338, 0x593427), (0x546936, 0x374829), (0x2d6684, 0x1d405c), (0x864858, 0x562e38),
+    ]
+    let (top, bottom) = palettes[(hash >> 29).to_u64()]
+    (if first.is_empty() { "?" } else { "$first$last" }, top, bottom)
+}
+
+test "the sender badge uses the same first and last monogram rules" {
+    let (a, _, _) = avatar("Ada Lovelace, Me")
+    let (b, _, _) = avatar("info@acme.example")
+    let (c, _, _) = avatar("Élodie Martin (Team)")
+    assert a == "AL" && b == "A" && c == "ÉM"
+}
+
+test "dates across the new year retain the previous week section" {
+    let now = std.time.utc(std.time.Timestamp { ns: 1767355200000000000 })
+    let last = std.time.utc(std.time.Timestamp { ns: 1767096000000000000 })
+    let older = std.time.utc(std.time.Timestamp { ns: 1766664000000000000 })
+    assert section_title(now.date, now.date) == "Today"
+    assert section_title(last.date, now.date) == "This week"
+    assert section_title(older.date, now.date) == "Last week"
+    assert relative_date(last, now) == "Tue"
+    assert relative_date(older, now) == "25 Dec 2025"
+}
+
+
+priv fn row_at_offset(sections: [u64], height: u64, offset: u64) -> u64 {
+    if sections.len == 0 { return 0 }
+    let low: u64 = 0
+    let high = sections.len - 1
+    while low < high {
+        let middle = low + (high - low) / 2
+        let bottom = (middle + 1) * height + sections[middle] * 30
+        if offset < bottom { high = middle }
+        else { low = middle + 1 }
+    }
+    low
+}
+
+test "scroll offsets include date headings in both densities" {
+    let sections: Vec<u64> = [1, 1, 2, 3]
+    assert row_at_offset(sections, 64, 157) == 1
+    assert row_at_offset(sections, 64, 158) == 2
+    assert row_at_offset(sections, 50, 130) == 2
+    assert row_at_offset(sections, 50, 500) == 3
+    assert row_at_offset([], 50, 0) == 0
+}
+
+
+priv fn mailbox_window(index: u64, total: u64, margin: u64) -> (u64, u64) {
+    let count = std.num.min(total, 2 * margin + 1)
+    let centered = index - std.num.min(index, margin)
+    let start = std.num.min(centered, total - count)
+    (start, start + count)
+}
+
+test "mailbox window stays the same size near both ends" {
+    assert mailbox_window(0, 100, 8) == (0, 17)
+    assert mailbox_window(5, 100, 8) == (0, 17)
+    assert mailbox_window(50, 100, 8) == (42, 59)
+    assert mailbox_window(90, 100, 8) == (82, 99)
+    assert mailbox_window(99, 100, 8) == (83, 100)
+    assert mailbox_window(0, 3, 8) == (0, 3)
+    assert mailbox_window(0, 0, 8) == (0, 0)
+}

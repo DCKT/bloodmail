@@ -1,0 +1,326 @@
+namespace mail
+
+priv struct Clause {
+    priv field: str
+    priv value: str
+    priv negated: bool
+    priv phrase: bool
+}
+
+priv struct SearchQuery {
+    priv positive: Vec<str>
+    priv negative: Vec<str>
+    priv conditions: str
+    priv params: Vec<Param>
+    priv include_spam: bool
+    priv narrow: Option<Vec<i64>> = .None
+    priv include_trash: bool
+}
+
+priv fn normalize_field(word: str) -> str {
+    match std.text.ascii_lower_str(word) {
+        "from" => "sender"
+        "to" => "recipients"
+        "subject" => "subject"
+        "label" => "label"
+        "is" => "is"
+        "has" => "has"
+        "before" => "before"
+        "after" => "after"
+        _ => ""
+    }
+}
+
+priv fn next_whitespace(input: str) -> u64 {
+    let index: u64 = 0
+    while index < input.len() {
+        let d = std.text.decode_char(input, index)
+        if std.text.is_whitespace(d.c) { return index }
+        index += d.len
+    }
+    input.len()
+}
+
+priv fn parse_query(input: str) -> Vec<Clause> {
+    let clauses = Vec.new<Clause>()
+    let index: u64 = 0
+    while index < input.len() {
+        let d = std.text.decode_char(input, index)
+        if std.text.is_whitespace(d.c) {
+            index += d.len
+            continue
+        }
+        let negated = input.byte(index) == '-'
+        if negated { index += 1 }
+        let span = input[index..]
+        let word = span[..next_whitespace(span)]
+        let colon = word.find(":") ?? word.len()
+        let field = if colon < word.len() { normalize_field(word[..colon]) } else { "" }
+        if !field.is_empty() { index += colon + 1 }
+        let term = input[index..]
+        let phrase = term.starts_with("\"")
+        let length = if phrase { term.find_from("\"", 1) ?? term.len() } else { next_whitespace(term) }
+        if phrase && length == term.len() { return [] }
+        let value = if phrase { term[1..length].clone() } else { term[..length].clone() }
+        index += length
+        if phrase {
+            index += 1
+            if index < input.len() && !std.text.is_whitespace(std.text.decode_char(input, index).c) { return [] }
+        }
+        let filter = field == "label" || field == "is" || field == "has" || field == "before" || field == "after"
+        let has_value = if filter { !value.trim().is_empty() } else {
+            let chars = value.chars()
+            for c in chars {
+                if std.text.is_alphanumeric(c) { break true }
+            } else { false }
+        }
+        if !has_value {
+            if negated || phrase || !field.is_empty() { return [] }
+            continue
+        }
+        if value.contains("\"") || value.contains("\0") { return [] }
+        clauses.push(Clause { field, value, negated, phrase })
+    }
+    clauses
+}
+
+priv fn system_labels() -> Vec<str> {
+    ["INBOX", "SPAM", "TRASH", "UNREAD", "STARRED", "SENT", "DRAFT", "IMPORTANT", "CATEGORY_PERSONAL",
+        "CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS", "CATEGORY_UPDATES", "CATEGORY_FORUMS", "CHAT"]
+}
+
+priv fn label_ids(db: Database, value: str) -> Vec<str> needs { Sqlite } fails { Error } {
+    let result = Vec.new<str>()
+    let key = std.text.lower(value)
+    let ascii = std.text.ascii_lower_str(value)
+    for label in labels(db)? {
+        if std.text.ascii_lower_str(label.id) == ascii || std.text.lower(label.name) == key {
+            result.push(label.id.clone())
+        }
+    }
+    for id in system_labels() {
+        if std.text.ascii_lower_str(id) == ascii && !result.contains(id) { result.push(id.clone()) }
+    }
+    result
+}
+
+priv fn SearchQuery.condition(mut q: SearchQuery, sql: str, negated: bool) {
+    q.conditions.push(if negated { " AND NOT (" } else { " AND (" })
+    q.conditions.push(sql)
+    q.conditions.push(")")
+}
+
+priv const SEARCH_BATCH: u64 = 400
+priv const MAX_SEARCH_KEY_DATE: i64 = std.i64.MAX / 1024 - 8
+
+priv fn SearchQuery.consider_keys(mut q: SearchQuery, db: Database, sql: str, params: [Param]) needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "$sql LIMIT ${SEARCH_BATCH + 1}")?
+    defer finish(stmt)
+    bind_params(stmt, params)?
+    let keys = Vec.new<i64>()
+    while step(stmt)? { keys.push(Sqlite.column_int(stmt, 0)) }
+    if keys.len() > SEARCH_BATCH { return }
+    if q.narrow is .Some(previous) && previous.len() <= keys.len() { return }
+    q.narrow = .Some(keys)
+}
+
+priv fn SearchQuery.add_labels(mut q: SearchQuery, db: Database, ids: [str], negated: bool) needs { Sqlite } fails { Error } {
+    let slots = Vec.filled<str>(ids.len, "?")
+    let placeholders = std.text.join(slots, ",")
+    let member = "EXISTS (SELECT 1 FROM message_labels l WHERE l.message_id = m.id AND l.label_id IN ($placeholders))"
+    q.condition(member, negated)
+    for id in ids { q.params.push(.Text(id.clone())) }
+    if !negated {
+        let params = Vec.new<Param>()
+        for _pass in 0..2 {
+            for id in ids { params.push(.Text(id.clone())) }
+        }
+        q.consider_keys(db, "SELECT m.fts_key FROM thread_labels tl CROSS JOIN messages m ON m.thread_id = tl.thread_id
+            WHERE tl.label_id IN ($placeholders) AND $member AND m.fts_key IS NOT NULL", params)?
+    }
+}
+
+priv fn is_text(field: str) -> bool {
+    field == "" || field == "sender" || field == "recipients" || field == "subject"
+}
+
+priv fn date_clause(value: str) -> Option<i64> {
+    if value.len() != 10 { return .None }
+    let sep = value.byte(4)
+    if (sep != '/' && sep != '-') || value.byte(7) != sep { return .None }
+    let date = std.time.parse_date(value.replace("/", "-")) catch { std.Malformed { .. } => return .None }
+    .Some(std.time.days_from_civil(date) * 86400000)
+}
+
+priv fn build_search(db: Database, clauses: [Clause]) -> Option<SearchQuery> needs { Sqlite } fails { Error } {
+    let out = SearchQuery { positive: [], negative: [], conditions: "", params: [], include_spam: false, include_trash: false }
+    let last_text: Option<u64> = .None
+    for i in 0..clauses.len {
+        if is_text(clauses[i].field) { last_text = .Some(i) }
+    }
+    for i in 0..clauses.len {
+        let clause = clauses[i]
+        let key = std.text.ascii_lower_str(clause.value)
+        if is_text(clause.field) {
+            let length: u64 = 0
+            for _c in clause.value.chars() { length += 1 }
+            let wildcard = if last_text == .Some(i) && !clause.negated && !clause.phrase && length >= 3 { "*" } else { "" }
+            let field = if clause.field.is_empty() { "" } else { "${clause.field}:" }
+            let pattern = "$field\"${clause.value}\"$wildcard"
+            if clause.negated { out.negative.push(pattern) } else { out.positive.push(pattern) }
+        } else {
+            match clause.field {
+                "label" => {
+                    let ids = label_ids(db, clause.value)?
+                    if ids.is_empty() { return .None }
+                    if !clause.negated {
+                        out.include_spam = out.include_spam || ids.contains("SPAM")
+                        out.include_trash = out.include_trash || ids.contains("TRASH")
+                    }
+                    out.add_labels(db, ids, clause.negated)?
+                }
+                "is" => {
+                    let id = match key {
+                        "unread" => "UNREAD"
+                        "starred" => "STARRED"
+                        _ => return .None
+                    }
+                    out.add_labels(db, [id], clause.negated)?
+                }
+                "has" => {
+                    if key != "attachment" { return .None }
+                    out.condition("EXISTS (SELECT 1 FROM bodies b WHERE b.message_id = m.id AND b.attachment_names <> '')", clause.negated)
+                    if !clause.negated {
+                        out.consider_keys(db, "SELECT m.fts_key FROM bodies b CROSS JOIN messages m ON m.id = b.message_id
+                            WHERE b.attachment_names <> '' AND m.fts_key IS NOT NULL", [])?
+                    }
+                }
+                "before" => {
+                    let .Some(date) = date_clause(clause.value) else { return .None }
+                    out.condition("m.internal_date < ?", clause.negated)
+                    out.params.push(.Int(date))
+                }
+                "after" => {
+                    let .Some(date) = date_clause(clause.value) else { return .None }
+                    out.condition("m.internal_date >= ?", clause.negated)
+                    out.params.push(.Int(date))
+                }
+                _ => return .None
+            }
+        }
+    }
+    if !out.include_spam {
+        out.condition("EXISTS (SELECT 1 FROM message_labels l WHERE l.message_id = m.id AND l.label_id = 'SPAM')", true)
+    }
+    if !out.include_trash {
+        out.condition("EXISTS (SELECT 1 FROM message_labels l WHERE l.message_id = m.id AND l.label_id = 'TRASH')", true)
+    }
+    .Some(out)
+}
+
+priv struct Candidate {
+    id: str
+    key: i64
+    date: i64
+    seq: i64
+    excerpt: str
+}
+
+priv fn candidates(db: Database, sql: str, match_text: str, params: [Param], limit: u64) -> Map<str, Candidate> needs { Sqlite } fails { Error } {
+    let chosen = Map.new<str, Candidate>()
+    let before = std.i64.MAX
+    loop {
+        let stmt = prepare(db, sql)?
+        defer finish(stmt)
+        let bindings: Vec<Param> = []
+        if !match_text.is_empty() { bindings.push(.Text(match_text.clone())) }
+        bindings.push(.Int(before))
+        for param in params { bindings.push(param.clone()) }
+        bind_params(stmt, bindings)?
+        let count: u64 = 0
+        while step(stmt)? {
+            let item = Candidate { id: text(stmt, 0)?, key: Sqlite.column_int(stmt, 1),
+                date: Sqlite.column_int(stmt, 2), seq: Sqlite.column_int(stmt, 3), excerpt: text(stmt, 4)? }
+            before = item.key
+            count += 1
+            if chosen.get_view(item.id) is .Some(old) {
+                if item.date < old.date || (item.date == old.date && item.seq <= old.seq) { continue }
+            }
+            chosen.insert(item.id.clone(), item)
+        }
+        if count < SEARCH_BATCH { break }
+        // Index keys may advance on collision or share a clamped date.
+        let bound = if before > 0 { (before - 1) / 1024 } else { -1 }
+        if bound < MAX_SEARCH_KEY_DATE && before > 0 {
+            let newer: u64 = 0
+            for id in chosen.keys_view() {
+                if chosen.get_view(id) is .Some(item) && item.date > bound { newer += 1 }
+            }
+            if newer >= limit { break }
+        }
+    }
+    chosen
+}
+
+priv fn search_snapshot(db: Database, clauses: [Clause], limit: u64) -> Vec<SearchHit> needs { Sqlite } fails { Error } {
+    let .Some(filter) = build_search(db, clauses)? else { return [] }
+    let positive = std.text.join(filter.positive, " AND ")
+    let negative = std.text.join(filter.negative, " OR ")
+    let match_text = if positive.is_empty() { negative.clone() } else if negative.is_empty() { positive.clone() } else { "($positive) NOT ($negative)" }
+    let has_positive = !positive.is_empty()
+    let source = if has_positive { "fts CROSS JOIN messages m ON m.fts_key = fts.rowid WHERE fts MATCH ? AND fts.rowid < ?" }
+        else if !negative.is_empty() { "messages m WHERE m.fts_key NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?) AND m.fts_key < ?" }
+        else { "messages m WHERE m.fts_key < ?" }
+    let key = if has_positive { "fts.rowid" } else { "m.fts_key" }
+    if filter.narrow is .Some(keys) {
+        if keys.is_empty() { return [] }
+        filter.conditions.push(" AND $key IN (SELECT value FROM json_each(?))")
+        filter.params.push(.Text(std.json.encode(keys)))
+    }
+    let snippet = "snippet(fts, -1, '[', ']', '…', 12)"
+    let excerpt = if !has_positive { "m.snippet" } else if filter.narrow.is_some() { snippet.clone() } else { "''" }
+    let chosen = candidates(db, "SELECT m.thread_id, $key, m.internal_date, m.seq, $excerpt FROM $source
+        ${filter.conditions} ORDER BY $key DESC LIMIT $SEARCH_BATCH", match_text, filter.params, limit)?
+    let ranked = Vec.new<Candidate>()
+    for id in chosen.keys_view() {
+        if chosen.get_cloned(id) is .Some(item) { ranked.push(item) }
+    }
+    ranked.sort_by { a, b => if a.date == b.date { b.seq.cmp(a.seq) } else { b.date.cmp(a.date) } }
+    let count = std.num.min(limit, ranked.len())
+    let excerpts = Map.new<i64, str>()
+    if has_positive && filter.narrow.is_none() && count > 0 {
+        let keys = Vec.new<i64>()
+        let lo = std.i64.MAX
+        let hi = std.i64.MIN
+        for i in 0..count {
+            let value = ranked[i].key
+            lo = std.num.min(lo, value)
+            hi = std.num.max(hi, value)
+            keys.push(value)
+        }
+        let stmt = prepare(db, "SELECT rowid, CASE WHEN rowid IN (SELECT value FROM json_each(?)) THEN $snippet END
+            FROM fts WHERE fts MATCH ? AND rowid BETWEEN ? AND ?")?
+        defer finish(stmt)
+        bind_params(stmt, [.Text(std.json.encode(keys)), .Text(match_text.clone()), .Int(lo), .Int(hi)])?
+        while step(stmt)? {
+            if optional_text(stmt, 1)? is .Some(value) { excerpts.insert(Sqlite.column_int(stmt, 0), value) }
+        }
+    }
+    let rows = Vec.new<SearchHit>()
+    for i in 0..count {
+        let item = ranked[i]
+        let .Some(thread) = thread_summary(db, item.id)? else { fail Error.InvalidData }
+        rows.push(SearchHit { thread, excerpt: excerpts.lookup(item.key) ?? item.excerpt.clone() })
+    }
+    rows
+}
+
+/// The newest matching message determines the position and excerpt for its thread.
+pub fn search(db: Database, query: str, limit: u64) -> Vec<SearchHit> needs { Sqlite } fails { Error } {
+    if limit == 0 { return [] }
+    let clauses = parse_query(query)
+    if clauses.is_empty() { return [] }
+    execute(db, "SAVEPOINT mailbox_search")?
+    defer { let _ = try execute(db, "RELEASE mailbox_search") }
+    search_snapshot(db, clauses, limit)?
+}

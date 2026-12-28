@@ -1,0 +1,71 @@
+namespace rune_mail.native
+
+priv extern service Platform {
+    fn fixture_path_ok(path: [u8]) -> bool = "rmail_fixture_path_ok"
+    fn temp_directory(path: [u8]) -> bool = "rmail_temp_directory"
+    fn write_tree(path: [u8], contents: [u8]) -> i32 = "rmail_tree_write"
+    fn demo_path(mut bytes: [u8]) -> i64 = "rmail_demo_path"
+    fn demo_cleanup() = "rmail_demo_cleanup"
+    fn run_worker(mode: [u8], path: [u8], days: u32) -> i32 = "rmail_run_worker"
+    fn notification_settings(enabled: bool, explicit: bool) = "rmail_notification_settings"
+    fn notify(count: u64) = "rmail_notify"
+    fn search(path: [u8], query: [u8]) -> i32 = "rmail_search"
+    fn changed(path: [u8]) -> bool = "rmail_changed"
+    fn fetch_body(path: [u8], id: [u8]) = "rmail_fetch_body"
+    fn cancel_fetches() = "rmail_cancel_fetches"
+    fn stop_worker() = "rmail_stop_worker"
+    fn open_window() -> i32 = "rmail_ui_open"
+    fn open_benchmark() -> i32 = "rmail_ui_open_benchmark"
+    fn viewport_height() -> u64 = "rmail_ui_viewport_height"
+    fn select_row(index: u64, reveal: bool, pending: [u8], notice: [u8]) -> bool = "rmail_ui_select_row"
+    fn key_kind(repeat: bool) -> i32 = "rmail_ui_key_kind"
+    fn event(mut buffer: [u8]) -> i32 = "rmail_ui_event"
+    fn present(json: [u8]) -> i32 = "rmail_ui_present"
+    fn scroll(pixels: i32) = "rmail_ui_scroll"
+    fn uuid(mut bytes: [u8]) = "rmail_uuid"
+    fn open_link(url: [u8], warning: [u8]) = "rmail_open_user_link"
+    fn received_file(name: [u8], data: [u8], preview: bool) -> i32 = "rmail_received_file"
+    fn pick_attachments() = "rmail_pick_attachments"
+    fn system_dark() -> bool = "rmail_system_dark"
+    fn tomorrow_morning() -> i64 = "rmail_tomorrow_morning"
+    fn read_private(path: [u8], mut buffer: [u8]) -> i64 = "rmail_read_private"
+    fn write_private(path: [u8], data: [u8]) -> i32 = "rmail_write_private"
+    fn sha256(bytes: [u8], mut digest: [u8]) = "rmail_sha256"
+}
+
+pub fn fixture_allowed(path: str) -> bool needs { Platform } {
+    Platform.fixture_path_ok(std.bytes.of_str(path))
+}
+
+test "native key down and repeat use the Blood event IDs" {
+    provide { Platform } {
+        assert Platform.key_kind(false) == 1
+        assert Platform.key_kind(true) == 10
+    }
+}
+
+pub fn next_event() -> (i32, str) needs { Platform } {
+    let buffer: Vec<u8> = Vec.filled(8192, 0)
+    let kind = Platform.event(mut buffer.items.slice_mut(0, 8192))
+    if kind < -1 {
+        let capacity = (-kind - 1).to_u64()
+        buffer = Vec.filled(capacity, 0)
+        kind = Platform.event(mut buffer.items.slice_mut(0, capacity))
+    }
+    if kind <= 0 { return (kind, "") }
+    let end: u64 = 0
+    while end < buffer.len() && buffer[end] != 0 { end += 1 }
+    (kind, std.text.from_utf8_slice(buffer.view_of()[0..end]) ?? "")
+}
+
+priv fn temporary_config(path: str) -> bool needs { Platform } {
+    if fixture_allowed(path) { return true }
+    let folder = std.path.parent(path) ?? ""
+    Platform.temp_directory(std.bytes.of_str(folder))
+}
+
+priv fn uuid() -> str needs { Platform } {
+    let bytes = Vec.filled<u8>(36, 0)
+    Platform.uuid(mut bytes.items.slice_mut(0, 36))
+    std.text.from_utf8_slice(bytes.view_of()) ?? ""
+}

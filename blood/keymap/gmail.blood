@@ -1,0 +1,72 @@
+namespace rune_mail.keymap
+
+// Mirrors crates/keymap/presets/gmail.toml.
+priv fn gmail_overlay() -> Overlay {
+    let overlay = Overlay.empty()
+    overlay.counts = .Some(false)
+    overlay.timeout_ms = .Some(1000)
+    // [normal.global]
+    add_builtin(mut overlay, .Normal, .Global, "<D-k>", .Palette)
+    add_builtin(mut overlay, .Normal, .Global, "?", .Help)
+    // [normal.mail]
+    add_builtin(mut overlay, .Normal, .Mail, "B", .Snooze)
+    add_builtin(mut overlay, .Normal, .Mail, "gz", .GoSnoozed)
+    add_builtin(mut overlay, .Normal, .Mail, "<D-s>", .SaveSearch)
+    add_builtin(mut overlay, .Normal, .Mail, "<D-S-s>", .SavedSearches)
+    add_builtin(mut overlay, .Normal, .Mail, "e", .Archive)
+    add_builtin(mut overlay, .Normal, .Mail, "#", .Trash)
+    add_builtin(mut overlay, .Normal, .Mail, "!", .Spam)
+    add_builtin(mut overlay, .Normal, .Mail, "s", .Star)
+    add_builtin(mut overlay, .Normal, .Mail, "I", .MarkRead)
+    add_builtin(mut overlay, .Normal, .Mail, "U", .MarkUnread)
+    add_builtin(mut overlay, .Normal, .Mail, "l", .Label)
+    add_builtin(mut overlay, .Normal, .Mail, "v", .Move)
+    add_builtin(mut overlay, .Normal, .Mail, "z", .Undo)
+    add_builtin(mut overlay, .Normal, .Mail, "c", .Compose)
+    add_builtin(mut overlay, .Normal, .Mail, "r", .Reply)
+    add_builtin(mut overlay, .Normal, .Mail, "a", .ReplyAll)
+    add_builtin(mut overlay, .Normal, .Mail, "f", .Forward)
+    add_builtin(mut overlay, .Normal, .Mail, "/", .Search)
+    add_builtin(mut overlay, .Normal, .Mail, "gi", .GoInbox)
+    add_builtin(mut overlay, .Normal, .Mail, "gs", .GoStarred)
+    add_builtin(mut overlay, .Normal, .Mail, "gt", .GoSent)
+    add_builtin(mut overlay, .Normal, .Mail, "gd", .GoDrafts)
+    add_builtin(mut overlay, .Normal, .Mail, "ga", .GoAllMail)
+    add_builtin(mut overlay, .Normal, .Mail, "gl", .GoLabel)
+    // [normal.list]
+    add_builtin(mut overlay, .Normal, .List, "j", .MoveDown)
+    add_builtin(mut overlay, .Normal, .List, "k", .MoveUp)
+    add_builtin(mut overlay, .Normal, .List, "o", .OpenThread)
+    add_builtin(mut overlay, .Normal, .List, "<CR>", .OpenThread)
+    add_builtin(mut overlay, .Normal, .List, "x", .MarkThread)
+    // [normal.reader]
+    add_builtin(mut overlay, .Normal, .Reader, "A", .Attachments)
+    add_builtin(mut overlay, .Normal, .Reader, "j", .NextThread)
+    add_builtin(mut overlay, .Normal, .Reader, "k", .PrevThread)
+    add_builtin(mut overlay, .Normal, .Reader, "<Space>", .PageDown)
+    add_builtin(mut overlay, .Normal, .Reader, "<S-Space>", .PageUp)
+    add_builtin(mut overlay, .Normal, .Reader, "n", .NextMessage)
+    add_builtin(mut overlay, .Normal, .Reader, "p", .PrevMessage)
+    add_builtin(mut overlay, .Normal, .Reader, "<CR>", .ToggleMessage)
+    add_builtin(mut overlay, .Normal, .Reader, ";", .ExpandAll)
+    add_builtin(mut overlay, .Normal, .Reader, ":", .CollapseAll)
+    add_builtin(mut overlay, .Normal, .Reader, "u", .BackToList)
+    add_builtin(mut overlay, .Normal, .Reader, "<Esc>", .BackToList)
+    add_builtin(mut overlay, .Normal, .Reader, "F", .LinkHints)
+    // [normal.composer]
+    add_builtin(mut overlay, .Normal, .Composer, "<D-S-a>", .AttachFiles)
+    add_builtin(mut overlay, .Normal, .Composer, "<D-CR>", .Send)
+    // [insert.global]
+    add_builtin(mut overlay, .Insert, .Global, "<Esc>", .ExitMode)
+    add_builtin(mut overlay, .Insert, .Global, "<D-k>", .Palette)
+    // [insert.composer]
+    add_builtin(mut overlay, .Insert, .Composer, "<D-S-a>", .AttachFiles)
+    add_builtin(mut overlay, .Insert, .Composer, "<Esc>", .CloseComposer)
+    add_builtin(mut overlay, .Insert, .Composer, "<D-CR>", .Send)
+    // [command.global]
+    add_builtin(mut overlay, .Command, .Global, "<Esc>", .ExitMode)
+    add_builtin(mut overlay, .Command, .Global, "<CR>", .Confirm)
+    // [hint.global]
+    add_builtin(mut overlay, .Hint, .Global, "<Esc>", .ExitMode)
+    overlay
+}

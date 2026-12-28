@@ -1,0 +1,114 @@
+namespace mail
+
+pub extern service Network {
+    fn request(url: [u8], method: [u8], token: [u8], content_type: [u8], body: [u8], mut status: i32) -> u64 = "rmail_http"
+    fn size(raw: u64) -> u64 = "rmail_data_count"
+    fn copy(raw: u64, mut out: [u8]) = "rmail_data_copy"
+    fn release(raw: u64) = "rmail_data_release"
+    fn load_token(account: [u8]) -> u64 = "rmail_token_load"
+    fn store_token(account: [u8], token: [u8]) -> i32 = "rmail_token_store"
+    fn remove_token(account: [u8]) -> i32 = "rmail_token_remove"
+}
+
+@derive(Copy)
+pub enum NetworkError {
+    Transport
+    InvalidAction
+    Status { code: i32 }
+    MalformedResponse
+    Keychain
+    Offline
+    MissingAccount
+    AccountMismatch
+    MissingClientSecret
+}
+
+priv struct HttpResponse { status: i32, body: str }
+
+priv fn read_buffer(raw: u64) -> Vec<u8> needs { Network } fails { NetworkError } {
+    if raw == 0 { fail NetworkError.Transport }
+    defer Network.release(raw)
+    let size = Network.size(raw)
+    let bytes = Vec.filled<u8>(size, 0)
+    Network.copy(raw, mut bytes.items.slice_mut(0, size))
+    bytes
+}
+
+priv fn read_response(raw: u64) -> str needs { Network } fails { NetworkError } {
+    std.text.from_utf8(read_buffer(raw)?) ?? fail NetworkError.MalformedResponse
+}
+
+priv struct HttpRequest {
+    url: str
+    method: str
+    token: str = ""
+    content_type: str
+    body: str
+}
+
+priv fn request(input: HttpRequest) -> HttpResponse needs { Network } fails { NetworkError } {
+    let status: i32 = 0
+    let raw = Network.request(input.url, input.method, input.token, input.content_type, input.body, mut status)
+    let content = std.text.from_utf8(read_buffer(raw)?) ?? ""
+    HttpResponse { status, body: content }
+}
+
+priv fn response_json<T: std.Json>(response: HttpResponse) -> T fails { NetworkError } {
+    if response.status < 200 || response.status >= 300 { fail NetworkError.Status { code: response.status } }
+    std.json.decode<T>(response.body) ?? fail NetworkError.MalformedResponse
+}
+
+priv fn url_component(value: str) -> str {
+    let encoded = ""
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if std.text.is_ascii_alnum(c) || c == 45 || c == 46 || c == 95 || c == 126 {
+            encoded.push(value[i..i + 1])
+        } else { percent_escape(mut encoded, c, "%") }
+    }
+    encoded
+}
+
+@derive(std.Json)
+pub struct OAuthClient {
+    pub client_id: str
+    pub client_secret: str
+    pub auth_uri: str = "https://accounts.google.com/o/oauth2/v2/auth"
+    pub token_uri: str = "https://oauth2.googleapis.com/token"
+}
+
+@derive(std.Json)
+priv struct InstalledClient { installed: OAuthClient }
+
+@derive(std.Json)
+priv struct TokenResponse {
+    access_token: str
+    refresh_token: Option<str> = .None
+    expires_in: u64 = 3600
+}
+
+pub fn load_client() -> OAuthClient needs { std.sys.Env, std.sys.Fs } fails { NetworkError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let path = std.sys.Env.var("RUNE_MAIL_CLIENT_SECRET") ?? "$home/.config/rune-mail/client_secret.json"
+    let json = std.sys.Fs.read_text(path) ?? fail NetworkError.MissingClientSecret
+    let client = std.json.decode<InstalledClient>(json) ?? fail NetworkError.MissingClientSecret
+    client.installed.clone()
+}
+
+priv fn exchange_token(client: OAuthClient, grant: str) -> TokenResponse needs { Network } fails { NetworkError } {
+    let body = "$grant&client_id=${url_component(client.client_id)}&client_secret=${url_component(client.client_secret)}"
+    response_json<TokenResponse>(request(HttpRequest { url: client.token_uri.clone(), method: "POST", content_type: "application/x-www-form-urlencoded", body })?)?
+}
+
+pub fn offline() -> bool needs { std.sys.Env } {
+    let value = std.sys.Env.var("RUNE_MAIL_OFFLINE") ?? ""
+    !value.is_empty() && value != "0"
+}
+
+priv fn refresh_access(client: OAuthClient, account: str) -> TokenResponse needs { Network, std.sys.Env } fails { NetworkError } {
+    if offline() { fail NetworkError.Offline }
+    let raw = Network.load_token(account)
+    if raw == 0 { fail NetworkError.Keychain }
+    let refresh = read_response(raw)?
+    exchange_token(client, "grant_type=refresh_token&refresh_token=${url_component(refresh)}")?
+}

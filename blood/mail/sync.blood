@@ -1,0 +1,239 @@
+namespace mail
+
+@derive(Copy)
+pub struct SyncReport {
+    pub changed_threads: u64
+    pub full_reload: bool
+}
+
+priv linear struct WorkerLock { raw: u64 }
+
+priv fn lock_worker(path: str) -> WorkerLock needs { Sqlite } fails { Error } {
+    let raw = provide { std.mem.Arena } {
+        let lock_path = std.ffi.CStr.from_str("$path.sync.lock") ?? fail Error.InvalidPath
+        Sqlite.open_lock(lock_path, c"a")
+    }
+    if raw == 0 { fail Error.WriterLock }
+    if Sqlite.try_lock(Sqlite.lock_fd(raw), 6) != 0 {
+        let _ = Sqlite.close_lock(raw)
+        fail Error.WriterLock
+    }
+    WorkerLock { raw }
+}
+
+priv fn unlock_worker(move lock: WorkerLock) needs { Sqlite } {
+    let WorkerLock { raw } = move lock
+    let _ = Sqlite.close_lock(raw)
+}
+
+priv fn sync_writer(path: str) -> Database needs { Sqlite, std.sys.Clock } fails { Error } {
+    let attempts: u64 = 0
+    loop {
+        let result = try open_writer(path)
+        match move result {
+            .Ok(db) => return move db
+            .Err(Error.WriterLock) => {
+                if attempts == 50 { fail Error.WriterLock }
+                attempts += 1
+                std.time.sleep(std.time.nanos(20000000))
+            }
+            .Err(error) => fail error
+        }
+    }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000000 }
+
+priv fn store_remote_thread(path: str, token: str, id: str) needs { Sqlite, Network, std.sys.Clock } fails { Error, NetworkError } {
+    let remote = gmail_thread(token, id)?
+    let db = sync_writer(path)?
+    defer close(move db)
+    store_thread(db, id, remote)?
+}
+
+priv fn sync_labels(path: str, token: str) needs { Sqlite, Network, std.sys.Clock } fails { Error, NetworkError } {
+    let remote = gmail_get<GmailLabels>(token, "labels", [])?
+    let db = sync_writer(path)?
+    defer close(move db)
+    store_labels(db, remote.labels)?
+}
+
+priv fn first_sync_ids(path: str, refs: [GmailThreadRef], full: bool) -> Vec<str> needs { Sqlite } fails { Error } {
+    let db = open(path)?
+    defer close(move db)
+    let ids = Vec.new<str>()
+    let listed = Set.new<str>()
+    for candidate in refs {
+        if listed.insert(candidate.id.clone()) && (candidate.historyId.is_none() ||
+            thread_history_id(db, candidate.id)? != candidate.historyId) {
+            ids.push(candidate.id.clone())
+        }
+    }
+    if full {
+        for existing in query_ids(db, "SELECT id FROM threads ORDER BY id", [])? {
+            if !listed.contains(existing) { ids.push(existing.clone()) }
+        }
+    }
+    ids
+}
+
+priv fn initial_sync(path: str, token: str, days: u32, full: bool) -> SyncReport needs { Sqlite, Network, std.sys.Clock } fails { Error, NetworkError } {
+    let profile = gmail_get<GmailProfile>(token, "profile", [])?
+    {
+        let db = sync_writer(path)?
+        defer close(move db)
+        owned_cache(db, profile.emailAddress)?
+    }
+    sync_labels(path, token)?
+    let refs = gmail_threads(token, "newer_than:${days}d", .Some("INBOX"))?
+    let ids = first_sync_ids(path, refs, full)?
+    for id in ids {
+        store_remote_thread(path, token, id)?
+        std.time.sleep(std.time.nanos(400000000))
+    }
+    sync_remote_drafts(path, token)?
+    let db = sync_writer(path)?
+    defer close(move db)
+    save_checkpoint(db, profile.historyId, now_ms(), 0)?
+    SyncReport { changed_threads: ids.len(), full_reload: full }
+}
+
+priv fn history_threads(path: str, history: GmailHistory) -> Vec<str> needs { Sqlite } fails { Error } {
+    let db = open(path)?
+    defer close(move db)
+    let changed = Set.new<str>()
+    for record in history.records {
+        for entry in record.messagesAdded {
+            let _ = changed.insert(entry.message.threadId.clone())
+        }
+        for entry in record.messagesDeleted {
+            if message_exists(db, entry.message.id)? { let _ = changed.insert(entry.message.threadId.clone()) }
+        }
+        for entry in record.labelsAdded {
+            if entry.labelIds.contains("INBOX") || message_exists(db, entry.message.id)? {
+                let _ = changed.insert(entry.message.threadId.clone())
+            }
+        }
+        for entry in record.labelsRemoved {
+            if message_exists(db, entry.message.id)? { let _ = changed.insert(entry.message.threadId.clone()) }
+        }
+    }
+    let ids = Vec.new<str>()
+    for id in changed.items_view() { ids.push(id.clone()) }
+    ids.sort()
+    ids
+}
+
+priv fn sync_metadata(path: str, token: str, days: u32, started: Option<i64>) -> SyncReport needs { Sqlite, Network, std.sys.Clock } fails { Error, NetworkError } {
+    let checkpoint = {
+        let db = open(path)?
+        defer close(move db)
+        state_value(db, "history_id")?
+    }
+    let .Some(since) = checkpoint else { return initial_sync(path, token, days, false)? }
+    let .Some(history) = gmail_history(token, since)? else { return initial_sync(path, token, days, true)? }
+    sync_labels(path, token)?
+    let ids = history_threads(path, history)?
+    for id in ids {
+        store_remote_thread(path, token, id)?
+        std.time.sleep(std.time.nanos(400000000))
+    }
+    sync_remote_drafts(path, token)?
+    if history.history is .Some(next) {
+        let db = sync_writer(path)?
+        defer close(move db)
+        let incoming = if started is .Some(time) && next != since { count_arrivals(db, history, time)? } else { 0 }
+        save_checkpoint(db, next, now_ms(), incoming)?
+    }
+    SyncReport { changed_threads: ids.len(), full_reload: false }
+}
+
+priv fn worker_account(path: str) -> str needs { Sqlite, std.sys.Clock } fails { Error, NetworkError } {
+    let db = sync_writer(path)?
+    defer close(move db)
+    let .Some(owner) = account(db)? else { fail NetworkError.MissingAccount }
+    recover_ops(db)?
+    owner
+}
+
+priv struct WorkerToken {
+    raw: str
+    valid_until: i64
+}
+
+priv fn open_session(client: OAuthClient, owner: str) -> WorkerToken needs { Network, std.sys.Env, std.sys.Clock } fails { NetworkError } {
+    let fresh = refresh_access(client, owner)?
+    let profile = gmail_get<GmailProfile>(fresh.access_token, "profile", [])?
+    if !std.text.eq_ignore_ascii_case(owner, profile.emailAddress) { fail NetworkError.AccountMismatch }
+    let valid_seconds = std.num.clamp(fresh.expires_in, 2, 3600).to_i64()
+    WorkerToken { raw: fresh.access_token.clone(), valid_until: now_ms() + std.num.max(1, valid_seconds - 60) * 1000 }
+}
+
+pub fn sync_once(path: str, days: u32) -> SyncReport needs { Sqlite, Network, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error, NetworkError } {
+    if offline() { fail NetworkError.Offline }
+    let lock = lock_worker(path)?
+    defer unlock_worker(move lock)
+    let owner = worker_account(path)?
+    let client = load_client()?
+    let session = open_session(client, owner)?
+    drain_actions(path, session.raw)?
+    drain_drafts(path, session.raw, owner)?
+    let report = sync_metadata(path, session.raw, days, .None)?
+    fetch_bodies(path, session.raw, 24)?
+    report
+}
+
+pub fn sync_watch(path: str, days: u32) needs { Sqlite, Network, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error, NetworkError } {
+    if offline() { fail NetworkError.Offline }
+    let lock = lock_worker(path)?
+    defer unlock_worker(move lock)
+    let owner = worker_account(path)?
+    let client = load_client()?
+    let session: Option<WorkerToken> = .None
+    let next_sync: i64 = 0
+    let started = now_ms()
+    let backoff: i64 = 1
+    loop {
+        let step: Option<()> = try { watch_step(path, days, client, owner, started, mut session, mut next_sync)? }
+        if step.is_some() {
+            backoff = 1
+            std.time.sleep(std.time.seconds(1))
+        } else {
+            // Recover markers on the next pass before replaying any idempotent work.
+            let reset: Option<str> = try worker_account(path)
+            if reset.is_none() { fail NetworkError.MissingAccount }
+            std.time.sleep(std.time.seconds(backoff))
+            backoff = std.num.min(60, backoff * 2)
+        }
+    }
+}
+
+priv fn watch_step(path: str, days: u32, client: OAuthClient, owner: str, started: i64, mut session: Option<WorkerToken>, mut next_sync: i64)
+    needs { Sqlite, Network, std.sys.Env, std.sys.Clock } fails { Error, NetworkError } {
+    let now = now_ms()
+    let fresh = match session {
+        .Some(value) => value.valid_until > now
+        .None => false
+    }
+    if !fresh { session = .Some(open_session(client, owner)?) }
+    let .Some(access) = session else { fail NetworkError.MissingAccount }
+    let token = access.raw.clone()
+    run_watch_cycle(path, days, owner, token, started, mut next_sync) catch {
+        NetworkError.Status { code } => {
+            if code == 401 { session = .None }
+            fail NetworkError.Status { code }
+        }
+        error => fail error
+    }
+}
+
+priv fn run_watch_cycle(path: str, days: u32, owner: str, token: str, started: i64, mut next_sync: i64)
+    needs { Sqlite, Network, std.sys.Clock } fails { Error, NetworkError } {
+    drain_actions(path, token)?
+    drain_drafts(path, token, owner)?
+    if now_ms() >= next_sync {
+        let _ = sync_metadata(path, token, days, .Some(started))?
+        next_sync = now_ms() + 15000
+    }
+    fetch_bodies(path, token, 1)?
+}

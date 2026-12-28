@@ -1,0 +1,143 @@
+namespace rune_mail.native
+
+priv struct Undo {
+    path: str
+    group: i64
+    action: str
+    ids: Vec<str>
+    label: Option<str>
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000
+}
+
+priv fn selected_ids(app: App, count: u32) -> Vec<str> {
+    let ids: Vec<str> = []
+    let s = app.state
+    for i in 0..app.rows.len() {
+        let thread = app.rows[i]
+        let included = if s.visual_anchor is .Some(anchor) {
+            i >= std.num.min(anchor, s.selected) && i <= std.num.max(anchor, s.selected)
+        } else { false }
+        if included || s.marked.contains(thread.id) { ids.push(thread.id.clone()) }
+    }
+    if ids.is_empty() && !s.selected_id.is_empty() {
+        let start = s.selected
+        let end = std.num.min(start + std.num.max(count.to_u64(), 1), app.rows.len())
+        for i in start..end { ids.push(app.rows[i].id.clone()) }
+    }
+    ids
+}
+
+priv fn apply_action(mut app: App, db: mail.Database, action: str, label: Option<str>, count: u32) -> Effect
+    needs { mail.Sqlite, std.sys.Clock, Platform } fails { mail.Error } {
+    if !app.can_write {
+        app.state.notice = "Actions unavailable offline"
+        return .None
+    }
+    let ids = selected_ids(app, count)
+    if ids.is_empty() { return .None }
+    let grouped: Map<str, Vec<str>> = Map.new()
+    for id in ids {
+        let target = route(app, id)
+        let batch = grouped.lookup(target.path) ?? []
+        batch.push(target.id.clone())
+        grouped.insert(target.path.clone(), move batch)
+    }
+    let touched: u64 = 0
+    let changes: Vec<Undo> = []
+    for path in grouped.keys_view() {
+        let batch = grouped.lookup(path) ?? continue
+        let writer = mail.open_writer(path)?
+        defer mail.close(move writer)
+        let result = mail.apply_action(writer, action, batch, label, now_ms())?
+        if result.touched.is_empty() { continue }
+        touched += result.touched.len()
+        changes.push(Undo { path: path.clone(), group: result.group, action: action.clone(), ids: batch, label: label.clone() })
+    }
+    if touched == 0 { return .None }
+    app.undo.push(move changes)
+    app.redo.clear()
+    app.state.marked.clear()
+    app.state.visual_anchor = .None
+    app.state.notice = "Updated $touched thread(s) · Undo"
+    refresh_after_action(mut app, db)?
+}
+
+priv fn refresh_after_action(mut app: App, db: mail.Database) -> Effect
+    needs { mail.Sqlite, std.sys.Clock, Platform } fails { mail.Error } {
+    let prior = app.state.selected_id.clone()
+    let reader = app.state.pane == .Reader
+    refresh(mut app, db)?
+    if reader {
+        if app.rows.is_empty() {
+            app.state.pane = .Mailbox
+            return .Reload
+        }
+        if prior != app.state.selected_id { app.state.pane = .Reader; return .OpenAdjacent }
+    }
+    .None
+}
+
+priv fn undo_action(mut app: App, db: mail.Database, again: bool) -> Effect
+    needs { mail.Sqlite, std.sys.Clock, Platform } fails { mail.Error } {
+    if !app.can_write {
+        app.state.notice = "Actions unavailable offline"
+        return .None
+    }
+    let entries = if again { app.redo.pop() ?? return .None } else { app.undo.pop() ?? return .None }
+    let changes: Vec<Undo> = []
+    let pending: Vec<Undo> = []
+    for item in entries {
+        let entry = item.clone()
+        let writer = mail.open_writer(entry.path) catch {
+            err => {
+                app.state.notice = mail_error(err)
+                pending.push(move entry)
+                continue
+            }
+        }
+        defer mail.close(move writer)
+        let result = if again {
+            mail.apply_action(writer, entry.action, entry.ids, entry.label, now_ms()) ?? {
+                pending.push(move entry)
+                continue
+            }
+        } else {
+            mail.undo_action(writer, entry.group, now_ms()) ?? {
+                pending.push(move entry)
+                continue
+            }
+        }
+        if !result.touched.is_empty() {
+            if again { entry.group = result.group }
+            changes.push(move entry)
+        }
+    }
+    if again {
+        if !pending.is_empty() { app.redo.push(move pending) }
+        if !changes.is_empty() { app.undo.push(move changes) }
+        app.state.notice = "Redid action"
+    } else {
+        if !pending.is_empty() { app.undo.push(move pending) }
+        if !changes.is_empty() { app.redo.push(move changes) }
+        app.state.notice = "Undid action"
+    }
+    refresh_after_action(mut app, db)?
+}
+
+priv fn mailbox_action(mut app: App, db: mail.Database, action: str, count: u32) -> Option<Effect>
+    needs { mail.Sqlite, std.sys.Clock, Platform } fails { mail.Error } {
+    let kind = match action {
+        "archive" | "trash" | "toggle_read" => action.clone(),
+        "spam" => "toggle_spam",
+        "star" => "toggle_star",
+        "mark_read" => "read",
+        "mark_unread" => "unread",
+        "undo" => { return .Some(undo_action(mut app, db, false)?) },
+        "redo" => { return .Some(undo_action(mut app, db, true)?) },
+        _ => { return .None },
+    }
+    .Some(apply_action(mut app, db, kind, .None, count)?)
+}

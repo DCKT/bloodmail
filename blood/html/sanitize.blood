@@ -1,0 +1,265 @@
+namespace rune_mail.html
+
+pub const CSP: str = "default-src 'none'; img-src cid: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+pub const IMAGE_CSP: str = "default-src 'none'; img-src cid: data: http: https:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+pub const BLOCK_RULES: str = """
+[{"trigger":{"url-filter":"^https?://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss?://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ftp://"},"action":{"type":"block"}}]
+"""
+
+pub struct Cid {
+    pub id: str
+    pub bytes: Vec<u8>
+}
+
+pub struct Link {
+    pub token: str
+    pub url: str
+    pub host: str
+    pub suspicious: Option<str> = .None
+}
+
+priv struct RenderContext {
+    priv remote_images: bool = false
+    priv copy: bool = false
+    priv links: Vec<Link> = []
+    priv start: u64 = 0
+    priv remaining: u64 = 200000
+    priv complex: bool = false
+    priv root: str = ""
+    priv root_class: str = ""
+    priv adaptive: bool = false
+    priv remaining_images: u64 = 8388608
+}
+
+priv fn escape(text: str) -> str from {} {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+pub fn normalize_cid(source: str) -> str {
+    let value = source.trim()
+    let start: u64 = if value.starts_with("<") { 1 } else { 0 }
+    let stop = if value.ends_with(">") { value.len() - 1 } else { value.len() }
+    std.text.lower(value[start..stop])
+}
+
+pub fn references_cid(source: str) -> bool { std.text.lower(source).contains("cid:") }
+
+priv fn safe_link(value: str, token: str) -> Option<Link> {
+    let url = value.trim()
+    let lower = std.text.lower(url)
+    if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")) {
+        return .None
+    }
+    for digit in url.chars() {
+        if digit < 32 || digit == 127 { return .None }
+    }
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return .None }
+    if parsed.scheme != "mailto" && parsed.host.is_empty() { return .None }
+    let host = link_host(parsed)
+    let suspicious: Option<str> = if parsed.userinfo.is_empty() { script_warning(host) } else { .Some("URL contains credentials") }
+    .Some(Link { token: token.clone(), url: parsed.href(), host: move host, suspicious })
+}
+
+priv fn href(mut context: RenderContext, value: str, source_links: [Link]) -> str {
+    if context.copy {
+        if !value.starts_with("rm-link:") { return "" }
+        let index = std.num.parse_u64(value[8..value.len()]) ?? std.u64.MAX
+        if index >= source_links.len || value != "rm-link:$index" { return "" }
+        if safe_link(source_links[index].url, "") is .Some(link) { return link.url.clone() }
+        return ""
+    }
+    let index = context.start + context.links.len()
+    let token = "rm-link:$index"
+    if safe_link(value, token) is .Some(link) {
+        context.links.push(link.clone())
+        return token
+    }
+    ""
+}
+
+priv fn starts_bytes(bytes: [u8], signature: [u8]) -> bool {
+    if bytes.len < signature.len { return false }
+    for index in 0..signature.len {
+        if bytes[index] != signature[index] { return false }
+    }
+    true
+}
+
+priv fn image_mime(bytes: [u8]) -> str {
+    if starts_bytes(bytes, [137, 80, 78, 71, 13, 10, 26, 10]) { return "image/png" }
+    if starts_bytes(bytes, [255, 216, 255]) { return "image/jpeg" }
+    if starts_bytes(bytes, [71, 73, 70, 56, 55, 97]) || starts_bytes(bytes, [71, 73, 70, 56, 57, 97]) {
+        return "image/gif"
+    }
+    if bytes.len >= 12 && starts_bytes(bytes, [82, 73, 70, 70]) &&
+        bytes[8] == 87 && bytes[9] == 69 && bytes[10] == 66 && bytes[11] == 80 { return "image/webp" }
+    ""
+}
+
+priv fn permit_image(mut context: RenderContext, size: u64) -> bool {
+    if size > 2097152 || size > context.remaining_images { return false }
+    context.remaining_images -= size
+    true
+}
+
+priv fn image_source(value: str, cids: [Cid], mut context: RenderContext) -> str {
+    let source = value.trim()
+    if source.len() > 2796224 { return "" }
+    let lower = std.text.lower(source)
+    if lower.starts_with("cid:") {
+        let decoded = ""
+        std.url.decode_component(source[4..source.len()], mut decoded) catch { std.Malformed { .. } => return "" }
+        let id = normalize_cid(decoded)
+        for part in cids {
+            if normalize_cid(part.id) != id { continue }
+            let mime = image_mime(part.bytes)
+            if mime.is_empty() || !permit_image(mut context, part.bytes.len()) { return "" }
+            return "data:$mime;base64,${std.enc.base64_str(part.bytes, .Standard)}"
+        }
+        return ""
+    }
+    if lower.starts_with("data:image/png;base64,") || lower.starts_with("data:image/jpeg;base64,") ||
+        lower.starts_with("data:image/gif;base64,") || lower.starts_with("data:image/webp;base64,") {
+        let comma = lower.find(",") ?? lower.len()
+        let raw = source[comma + 1..source.len()]
+        if raw.len() > std.enc.base64_encoded_len(std.num.min(context.remaining_images, 2097152), .Standard) { return "" }
+        let decoded = std.enc.base64_decode_vec(std.bytes.of_str(raw), .Standard) catch { std.Malformed { .. } => return "" }
+        let mime = image_mime(decoded)
+        if mime.is_empty() || lower[5..comma] != "$mime;base64" || !permit_image(mut context, decoded.len()) { return "" }
+        return source.clone()
+    }
+    if context.remote_images && (lower.starts_with("http://") || lower.starts_with("https://")) {
+        if safe_link(source, "") is .Some(link) {
+            let parsed = std.url.parse(link.url) catch { std.Malformed { .. } => return "" }
+            if parsed.userinfo.is_empty() { return "rm-image:${link.url}" }
+        }
+    }
+    ""
+}
+
+priv fn is_safe_tag(tag: str) -> bool {
+    let tags = "|a|abbr|b|big|blockquote|br|caption|center|code|col|colgroup|dd|div|dl|dt|em|font|h1|h2|h3|h4|h5|h6|hr|i|img|li|ol|p|pre|s|small|span|strike|strong|sub|sup|table|tbody|td|tfoot|th|thead|tr|u|ul|"
+    tags.contains("|$tag|")
+}
+
+priv fn is_void(tag: str) -> bool { tag == "br" || tag == "img" || tag == "hr" || tag == "col" }
+
+priv fn skip_subtree(tag: str) -> bool {
+    let tags = "|script|title|iframe|frame|frameset|object|embed|svg|math|noscript|noembed|noframes|template|textarea|xmp|plaintext|"
+    tags.contains("|$tag|")
+}
+
+priv fn attribute_allowed(name: str) -> bool {
+    let names = "|class|id|dir|lang|align|valign|bgcolor|width|height|border|cellpadding|cellspacing|colspan|rowspan|role|color|face|size|title|"
+    names.contains("|$name|")
+}
+
+priv fn class_names(value: str) -> str {
+    let classes: Vec<str> = []
+    for raw in value.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ") {
+        let name = raw.trim()
+        if !name.is_empty() && !name.starts_with("rm-") { classes.push(name.clone()) }
+    }
+    std.text.join(classes, " ")
+}
+
+priv fn write_attribute(mut dest: str, name: str, value: str) {
+    if !value.is_empty() { dest.push(" $name=\"${escape(value)}\"") }
+}
+
+priv fn write_attributes(mut dest: str, node: u64, tag: str, mut context: RenderContext, cids: [Cid], source_links: [Link]) needs { Parser } {
+    let count = Parser.attribute_count(node)
+    if count > 128 { return }
+    for index in 0..count {
+        let name = read_string(Parser.attribute_name(node, index))
+        if name.is_empty() { continue }
+        let value = read_string(Parser.attribute_value(node, index))
+        if value.len() > 65536 && !(tag == "img" && name == "src") { continue }
+        if tag == "a" && name == "href" {
+            let index = context.links.len()
+            write_attribute(mut dest, name, href(mut context, value, source_links))
+            if !context.copy { check_link_label(mut context, index, node) }
+        } else if tag == "img" && name == "src" {
+            write_attribute(mut dest, name, image_source(value, cids, mut context))
+        } else if context.copy {
+            if name == "colspan" || name == "rowspan" { write_attribute(mut dest, name, value) }
+        } else if name == "style" {
+            write_attribute(mut dest, name, scrub_style(value))
+        } else if name == "class" {
+            let classes = class_names(value)
+            if tag == "body" { context.root_class = move classes }
+            else { write_attribute(mut dest, name, classes) }
+        } else if name == "id" {
+            if !value.starts_with("rm-") { write_attribute(mut dest, name, value) }
+        } else if (tag == "img" && name == "alt") || attribute_allowed(name) {
+            write_attribute(mut dest, name, value)
+        }
+    }
+    if tag == "a" { dest.push(" rel=\"noopener noreferrer\"") }
+}
+
+priv fn render_tree(mut output: str, from: u64, depth: u64, mut context: RenderContext, cids: [Cid], source_links: [Link]) needs { Parser } {
+    let node = from
+    while node != 0 {
+        if depth > 200 || context.remaining == 0 || output.len() > 16777216 {
+            context.complex = true
+            return
+        }
+        context.remaining -= 1
+        if Parser.is_element(node) != 0 {
+            let tag = read_string(Parser.name(node))
+            if tag == "style" && !context.copy {
+                let child = Parser.child(node)
+                if child != 0 {
+                    let css = style_rules(read_string(Parser.text(child)), 0)
+                    if !css.is_empty() {
+                        if css.contains("color-scheme:light dark") || css.contains("color-scheme:dark light") { context.adaptive = true }
+                        output.push("<style>$css</style>")
+                    }
+                }
+            } else if (tag != "style") && !(context.copy && tag == "img") && !skip_subtree(tag) {
+                let safe = is_safe_tag(tag)
+                if safe {
+                    output.push("<$tag")
+                    write_attributes(mut output, node, tag, mut context, cids, source_links)
+                    output.push(">")
+                } else if tag == "body" && !context.copy {
+                    let attrs = ""
+                    write_attributes(mut attrs, node, tag, mut context, cids, source_links)
+                    context.root = move attrs
+                }
+                if !is_void(tag) {
+                    render_tree(mut output, Parser.child(node), depth + 1, mut context, cids, source_links)
+                    if safe { output.push("</$tag>") }
+                }
+            }
+        } else {
+            output.push(escape(read_string(Parser.text(node))))
+        }
+        node = Parser.sibling(node)
+    }
+}
+
+priv fn clean(input: str, mut context: RenderContext, cids: [Cid], source_links: [Link]) -> str needs { Parser } {
+    if input.is_empty() { return "" }
+    if input.len() > 8388608 {
+        context.complex = true
+        return ""
+    }
+    let doc = Parser.parse(input, input.len().to_i32())
+    if doc == 0 {
+        context.complex = true
+        return ""
+    }
+    defer Parser.free(doc)
+    let output = ""
+    render_tree(mut output, Parser.root(doc), 0, mut context, cids, source_links)
+    if output.len() > 16777216 { context.complex = true }
+    if context.complex { "" } else { output }
+}
+
+pub fn sanitize_copy(input: str, links: [Link]) -> str needs { Parser } {
+    let context = RenderContext { copy: true }
+    let output = clean(input, mut context, [], links)
+    if context.complex { "" } else { output }
+}

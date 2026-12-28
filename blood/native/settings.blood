@@ -1,0 +1,337 @@
+namespace rune_mail.native
+
+priv const SETTINGS_MAIL: u64 = 4
+priv const SETTINGS_SIGNATURE: u64 = 8
+priv const SETTINGS_ROWS: u64 = SETTINGS_SIGNATURE + 1
+
+@derive(std.Json)
+pub struct SettingsView {
+    pub focus: u64 = 0
+    pub theme: str = "system"
+    pub accent: str = "indigo"
+    pub density: str = "comfortable"
+    pub initials: bool = true
+    pub notifications: bool = true
+    pub send_delay: u64 = 10
+    pub days: u64 = 30
+    pub owner: str = ""
+    pub signature: str = ""
+    pub error: bool = false
+    pub can_save: bool = false
+}
+
+priv struct SettingsPanel {
+    view: SettingsView = SettingsView {}
+    typing: bool = false
+    previewed_density: bool = false
+    original_offset: Option<u64> = .None
+    original_selected: u64 = 0
+    original_id: str = ""
+    original_total: u64 = 0
+    original_height: u64 = 0
+}
+
+priv fn settings_owner(app: App) -> str {
+    if app.unified || !signature_address(app.account) { return "" }
+    std.text.lower(app.account)
+}
+
+priv fn open_settings(mut app: App) needs { Platform } {
+    if app.state.overlay != .None || app.state.pane == .Composer || app.state.visual_anchor.is_some() {
+        return
+    }
+    let owner = settings_owner(app)
+    app.settings = SettingsPanel {
+        view: SettingsView {
+            theme: app.preferences.theme.clone(), accent: app.preferences.accent.clone(),
+            density: app.preferences.density.clone(), initials: app.preferences.initials,
+            notifications: app.preferences.notifications, send_delay: app.preferences.send_delay,
+            days: app.preferences.days, signature: sender_signature(app.preferences.source, owner),
+            can_save: !app.preferences.path.is_empty(), owner,
+        },
+        original_offset: app.scroll_index, original_selected: app.state.selected,
+        original_id: app.state.selected_id.clone(), original_total: app.rows.len(),
+        original_height: Platform.viewport_height(),
+    }
+    app.keys.reset()
+    app.state.overlay = .Settings
+}
+
+priv fn reveal_settings_selection(mut app: App) {
+    app.reveal_selection = true
+    app.scroll_index = .None
+}
+
+priv fn preview_settings(mut app: App) needs { Platform } {
+    let compact = app.state.compact
+    let view = app.settings.view
+    apply_appearance(mut app.state, view.theme, view.density)
+    if compact != app.state.compact {
+        app.settings.previewed_density = true
+        reveal_settings_selection(mut app)
+    }
+}
+
+priv fn close_settings(mut app: App, saved: bool) needs { Platform } {
+    apply_appearance(mut app.state, app.preferences.theme, app.preferences.density)
+    if app.settings.previewed_density {
+        let panel = app.settings
+        if !saved && panel.original_selected == app.state.selected &&
+            panel.original_id == app.state.selected_id && panel.original_total == app.rows.len() &&
+            panel.original_height == Platform.viewport_height() {
+            app.restore_list_offset = true
+            app.scroll_index = panel.original_offset
+        } else {
+            reveal_settings_selection(mut app)
+        }
+    }
+    app.settings = SettingsPanel {}
+    app.state.overlay = .None
+}
+
+priv fn settings_source(source: str, original: Preferences, next: SettingsView, original_signature: str)
+    -> str fails { FileError } {
+    let _ = rune_mail.keymap.scalar_entries(source) ?? fail FileError {}
+    let updated = source.clone()
+    let changes: Vec<(bool, str, str)> = [
+        (next.theme != original.theme, "theme", std.json.encode(next.theme)),
+        (next.accent != original.accent, "accent", std.json.encode(next.accent)),
+        (next.density != original.density, "density", std.json.encode(next.density)),
+        (next.initials != original.initials, "initials", "${next.initials}"),
+        (next.notifications != original.notifications, "notifications", "${next.notifications}"),
+        (next.send_delay != original.send_delay, "send_undo_seconds", "${next.send_delay}"),
+        (next.days != original.days, "cache_days", "${next.days}"),
+    ]
+    for (changed, key, value) in changes {
+        if changed { updated = set_preference(updated, key, value)? }
+    }
+    if next.owner.is_empty() || next.signature == original_signature { return updated }
+    if next.signature.contains("\0") || sender_signature(source, next.owner) != original_signature { fail FileError {} }
+    let signature = if next.signature.trim().is_empty() { "" } else { next.signature.clone() }
+    updated = edit_signature(updated, next.owner, signature)?
+    if sender_signature(updated, next.owner) != signature { fail FileError {} }
+    updated
+}
+
+priv fn commit_settings(mut app: App) needs { Platform } fails { FileError } {
+    let view = app.settings.view
+    let original = app.preferences
+    let path = original.path
+    let source = if path.is_empty() { original.source.clone() } else { private_read(path, 65536)? }
+    let signature = sender_signature(original.source, view.owner)
+    if view.signature != signature && view.owner != settings_owner(app) { fail FileError {} }
+    let updated = settings_source(source, original, view, signature)?
+    if !private_write(path, source, updated, 65536) { fail FileError {} }
+    let next = preferences(path, updated)
+    next.keys_path = original.keys_path.clone()
+    next.preset = original.preset
+    let enable_alerts = next.notifications && !original.notifications
+    app.preferences = next
+    prefs_apply(mut app)
+    if app.live && enable_alerts { Platform.notification_settings(true, true) }
+    close_settings(mut app, true)
+}
+
+priv fn settings_focus(mut panel: SettingsPanel, focus: u64) {
+    if focus >= SETTINGS_ROWS { return }
+    panel.view.focus = focus
+    panel.typing = false
+}
+
+priv fn settings_reset(mut panel: SettingsPanel) {
+    let focus = panel.view.focus
+    let defaults = SettingsView {}
+    if focus < SETTINGS_MAIL {
+        panel.view.theme = defaults.theme.clone()
+        panel.view.accent = defaults.accent.clone()
+        panel.view.density = defaults.density.clone()
+        panel.view.initials = defaults.initials
+    } else if focus < SETTINGS_SIGNATURE {
+        panel.view.notifications = defaults.notifications
+        panel.view.send_delay = defaults.send_delay
+        panel.view.days = defaults.days
+    }
+    panel.typing = false
+}
+
+priv fn stage_preference(mut panel: SettingsPanel, key: str, value: str) {
+    if preference_value(key, value, preference_kind(key)).is_none() { return }
+    let focus = match key {
+        "theme" => { panel.view.theme = value.clone(); 0 },
+        "accent" => { panel.view.accent = value.clone(); 1 },
+        "density" => { panel.view.density = value.clone(); 2 },
+        "initials" => { panel.view.initials = value == "true"; 3 },
+        "notifications" => { panel.view.notifications = value == "true"; 4 },
+        "send_undo_seconds" => { panel.view.send_delay = std.num.parse_u64(value) ?? 10; 5 },
+        "cache_days" => { panel.view.days = std.num.parse_u64(value) ?? 30; 6 },
+        _ => return,
+    }
+    settings_focus(mut panel, focus)
+}
+
+priv fn settings_alerts(mut app: App, enabled: bool) needs { Platform } {
+    stage_preference(mut app.settings, "notifications", "$enabled")
+    if app.live && enabled && app.preferences.notifications { Platform.notification_settings(true, true) }
+}
+
+priv fn settings_action(mut app: App, action: str) needs { Platform } {
+    if action == "cancel" { close_settings(mut app, false); return }
+    if action == "settings/save" {
+        app.settings.typing = false
+        commit_settings(mut app) catch { FileError { .. } => { app.settings.view.error = true }, }
+        return
+    }
+    if action == "settings/reset" {
+        settings_reset(mut app.settings)
+        preview_settings(mut app)
+        return
+    }
+    if action == "settings/clear" && app.settings.view.focus == SETTINGS_SIGNATURE && !app.settings.view.owner.is_empty() {
+        app.settings.view.signature = ""
+        return
+    }
+    let parts = action.split("/")
+    if parts.len() != 3 { return }
+    if parts[0] == "settings" && parts[1] == "focus" {
+        let focus = std.num.parse_u64(parts[2]) ?? SETTINGS_ROWS
+        settings_focus(mut app.settings, focus)
+    }
+    if parts[0] == "preference" {
+        if parts[1] == "notifications" && (parts[2] == "true" || parts[2] == "false") {
+            settings_alerts(mut app, parts[2] == "true")
+        } else {
+            stage_preference(mut app.settings, parts[1], parts[2])
+            preview_settings(mut app)
+        }
+    }
+}
+
+priv fn choice_step(value: str, choices: [str], right: bool) -> str {
+    let delta = if right { 1 } else { choices.len - 1 }
+    for index in 0..choices.len {
+        if choices[index] == value { return choices[(index + delta) % choices.len].clone() }
+    }
+    value.clone()
+}
+
+priv fn number_key(mut panel: SettingsPanel, key: str, min: u64, max: u64, value: u64) -> u64 {
+    if key == "<BS>" {
+        let next = value / 10
+        panel.typing = next > 0
+        return std.num.max(min, next)
+    }
+    if key.len() == 1 && key.byte(0) >= '0' && key.byte(0) <= '9' {
+        let prefix = if panel.typing { value * 10 } else { 0 }
+        let next = prefix + (key.byte(0) - '0').to_u64()
+        panel.typing = next >= min
+        return std.num.clamp(next, min, max)
+    }
+    if key == "<Right>" || key == "l" || key == "<Left>" || key == "h" {
+        panel.typing = false
+        if key == "<Right>" || key == "l" { return std.num.min(value + 1, max) }
+        return std.num.max(value - std.num.min(value, 1), min)
+    }
+    value
+}
+
+priv fn settings_key(mut app: App, key: str, repeat: bool) needs { Platform } {
+    let focus = app.settings.view.focus
+    let editing = focus == SETTINGS_SIGNATURE && !app.settings.view.owner.is_empty()
+    if key == "<Esc>" && !repeat { settings_action(mut app, "cancel"); return }
+    if (key == "<CR>" && !editing || key == "<D-CR>" && focus == SETTINGS_SIGNATURE) && !repeat {
+        settings_action(mut app, "settings/save")
+        return
+    }
+    if key == "<Tab>" || (!editing && (key == "<Down>" || key == "j")) {
+        settings_focus(mut app.settings, (focus + 1) % SETTINGS_ROWS)
+        return
+    }
+    if key == "<S-Tab>" || (!editing && (key == "<Up>" || key == "k")) {
+        settings_focus(mut app.settings, (focus + SETTINGS_ROWS - 1) % SETTINGS_ROWS)
+        return
+    }
+    if editing { return }
+    match key {
+        "[" => { settings_focus(mut app.settings, 0); return },
+        "]" => { settings_focus(mut app.settings, SETTINGS_MAIL); return },
+        "s" => { settings_focus(mut app.settings, SETTINGS_SIGNATURE); return },
+        "r" if focus != SETTINGS_SIGNATURE => { settings_action(mut app, "settings/reset"); return },
+        "<Space>" if focus == SETTINGS_MAIL => {
+            settings_alerts(mut app, !app.settings.view.notifications)
+            return
+        },
+        _ => {},
+    }
+    if focus == 5 {
+        app.settings.view.send_delay = number_key(mut app.settings, key, 0, 300, app.settings.view.send_delay)
+        return
+    }
+    if focus == 6 {
+        app.settings.view.days = number_key(mut app.settings, key, 1, 3650, app.settings.view.days)
+        return
+    }
+    let right = key == "<Right>" || key == "l"
+    if !right && key != "<Left>" && key != "h" { return }
+    let view = app.settings.view
+    match focus {
+        0 => { app.settings.view.theme = choice_step(view.theme, ["system", "light", "dark"], right) },
+        1 => { app.settings.view.accent = choice_step(view.accent, ["indigo", "jade", "rose", "ocean"], right) },
+        2 => { app.settings.view.density = choice_step(view.density, ["comfortable", "compact"], right) },
+        3 => { app.settings.view.initials = !view.initials },
+        4 => { settings_alerts(mut app, right) },
+        _ => {},
+    }
+    preview_settings(mut app)
+}
+
+test "settings numbers replace, append, erase, and clamp" {
+    let panel = SettingsPanel {}
+    let seconds = number_key(mut panel, "2", 0, 300, 10)
+    assert seconds == 2 && panel.typing
+    seconds = number_key(mut panel, "9", 0, 300, seconds)
+    assert seconds == 29
+    seconds = number_key(mut panel, "9", 0, 300, seconds)
+    assert seconds == 299
+    assert number_key(mut panel, "9", 0, 300, seconds) == 300
+    assert number_key(mut panel, "<BS>", 0, 300, 300) == 30
+    assert number_key(mut panel, "<Left>", 0, 300, 30) == 29
+    assert !panel.typing
+    assert number_key(mut panel, "0", 1, 3650, 30) == 1
+    assert !panel.typing
+    assert number_key(mut panel, "6", 1, 3650, 1) == 6
+    assert number_key(mut panel, "<BS>", 1, 3650, 6) == 1
+    assert !panel.typing
+}
+
+test "settings reset affects only the focused tab" {
+    let panel = SettingsPanel { view: SettingsView {
+        focus: 6, theme: "dark", days: 180, send_delay: 100, signature: "Regards",
+    }, typing: true }
+    settings_reset(mut panel)
+    assert panel.view.theme == "dark" && panel.view.days == 30 && panel.view.send_delay == 10
+    assert panel.view.signature == "Regards" && !panel.typing
+    stage_preference(mut panel, "cache_days", "22")
+    settings_focus(mut panel, 1)
+    settings_reset(mut panel)
+    assert panel.view.theme == "system" && panel.view.days == 22
+    settings_focus(mut panel, 8)
+    settings_reset(mut panel)
+    assert panel.view.signature == "Regards" && panel.view.days == 22
+}
+
+test "settings merge unchanged fields and reject a conflicting sender edit" {
+    let original = "theme = 'light' # note\ncache_days = 7\n[signatures]\n'owner@example.invalid' = 'Original'\n"
+    let current = original.replace("cache_days = 7", "cache_days = 90")
+    let next = SettingsView {
+        theme: "dark", days: 7, owner: "owner@example.invalid", signature: "Regards,\nAndré",
+    }
+    let updated = settings_source(current, preferences("", original), next, "Original")?
+    assert updated.contains("theme = \"dark\" # note")
+    assert preferences("", updated).days == 90
+    assert sender_signature(updated, next.owner) == next.signature
+    let conflicting = current.replace("'Original'", "'External'")
+    assert (try settings_source(conflicting, preferences("", original), next, "Original")).is_err()
+    let clear = SettingsView { theme: "dark", days: 90, owner: "owner@example.invalid", signature: " \n " }
+    let cleared = settings_source(updated, preferences("", updated), clear, next.signature)?
+    assert sender_signature(cleared, clear.owner).is_empty()
+}

@@ -1,0 +1,142 @@
+namespace rune_mail.compose
+
+pub struct Address {
+    pub name: Option<str> = .None
+    pub address: str
+}
+
+@derive(Copy)
+pub struct RecipientSpan {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Address.display(mailbox: Address) -> str {
+    let .Some(name) = mailbox.name else { return mailbox.address.clone() }
+    let quoted = name.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$quoted\" <${mailbox.address}>"
+}
+
+pub fn display_recipients(addresses: [Address]) -> str {
+    let labels: Vec<str> = []
+    for address in addresses { labels.push(address.display()) }
+    std.text.join(labels, ", ")
+}
+
+priv fn recipient_spans(text: str) -> Vec<RecipientSpan> {
+    let spans: Vec<RecipientSpan> = []
+    let start: u64 = 0
+    let quoted = false
+    let escaped = false
+    let angle = false
+    // RFC-822 separators use ASCII bytes. UTF-8 bytes cannot match one.
+    for offset in 0..text.len() {
+        let byte = text.byte(offset)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if quoted && byte == 92 {
+            escaped = true
+        } else if byte == 34 {
+            quoted = !quoted
+        } else if !quoted {
+            if byte == 60 { angle = true }
+            else if byte == 62 { angle = false }
+            else if !angle && (byte == 44 || byte == 59) {
+                spans.push(RecipientSpan { start, end: offset })
+                start = offset + 1
+            }
+        }
+    }
+    spans.push(RecipientSpan { start, end: text.len() })
+    spans
+}
+
+pub fn active_recipient_span(text: str, offset: u64) -> RecipientSpan {
+    for span in recipient_spans(text) {
+        if span.end >= offset { return span }
+    }
+    RecipientSpan { start: text.len(), end: text.len() }
+}
+
+priv fn unquote(text: str) -> str {
+    let result = ""
+    let escaped = false
+    for scalar in text.chars() {
+        if !escaped && scalar == '\\' {
+            escaped = true
+        } else {
+            std.text.push_char(mut result, scalar)
+            escaped = false
+        }
+    }
+    result
+}
+
+priv fn parse_mailbox(text: str) -> Address {
+    let fallback = Address { address: text.clone() }
+    if !text.ends_with(">") { return fallback }
+    let open = text.rfind("<") catch { NotFound { .. } => return fallback }
+    let name = text[0..open].trim()
+    let named = name.clone()
+    if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") {
+        named = unquote(name[1..name.len() - 1])
+    } else if name.contains("@") || name.contains("<") || name.contains(">") || name.contains("\"") {
+        return fallback
+    }
+    let visible: Option<str> = if named.is_empty() { .None } else { Option.Some(named.clone()) }
+    let address = text[open + 1..text.len() - 1].trim()
+    Address { name: visible, address: address.clone() }
+}
+
+pub fn parse_recipients(text: str) -> Vec<Address> {
+    let addresses: Vec<Address> = []
+    for span in recipient_spans(text) {
+        let value = text[span.start..span.end].trim()
+        if !value.is_empty() { addresses.push(parse_mailbox(value)) }
+    }
+    addresses
+}
+
+priv fn is_control(scalar: u32) -> bool {
+    scalar < 32 || (scalar >= 127 && scalar <= 159)
+}
+
+priv fn check_header(value: str) fails { ComposeError } {
+    for scalar in value.chars() {
+        if is_control(scalar) { fail ComposeError { message: "Control character in header" } }
+    }
+}
+
+pub fn valid_recipient(value: str) -> bool {
+    let at = value.find("@") catch { NotFound { .. } => return false }
+    if at == 0 || at + 1 == value.len() || value[at + 1..value.len()].contains("@") {
+        return false
+    }
+    for scalar in value.chars() {
+        if scalar >= 128 || is_control(scalar) { return false }
+        match scalar {
+            ' ' | ',' | ';' | '<' | '>' | '"' | '\\' | '(' | ')' | ':' => return false
+            _ => ()
+        }
+    }
+    true
+}
+
+pub fn Draft.validate(draft: Draft) fails { ComposeError } {
+    check_header(draft.subject)?
+    let _ = remaining_bytes(draft.attachments)?
+    let total: u64 = 0
+    for text in [draft.to.clone(), draft.cc.clone(), draft.bcc.clone()] {
+        for address in parse_recipients(text) {
+            if !valid_recipient(address.address) { fail ComposeError { message: "Invalid address" } }
+            if address.name is .Some(name) { check_header(name)? }
+            total += 1
+        }
+    }
+    if total == 0 { fail ComposeError { message: "Add at least one recipient" } }
+    for mark in draft.formatting {
+        if !mark.valid_for(draft.body) { fail ComposeError { message: "Invalid formatting range" } }
+    }
+}

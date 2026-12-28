@@ -1,0 +1,122 @@
+namespace rune_mail.html
+
+priv fn strip_format(text: str) -> str {
+    let clean = ""
+    for char in text.chars() {
+        if char == 173 || char == 1564 || char == 6158 || (char >= 8203 && char <= 8207) ||
+            (char >= 8234 && char <= 8238) || (char >= 8288 && char <= 8303) || char == 65279 { continue }
+        std.text.push_char(mut clean, char)
+    }
+    clean
+}
+
+priv fn unbalanced(url: str, open: u32, close: u32) -> bool {
+    let count: i64 = 0
+    for char in url.chars() {
+        if char == open { count += 1 }
+        if char == close { count -= 1 }
+    }
+    count < 0
+}
+
+priv fn link_end(line: str, start: u64) -> u64 {
+    let end = start
+    while end < line.len() {
+        let point = std.text.decode_char(line, end)
+        if std.text.is_whitespace(point.c) || point.c == '<' || point.c == '>' || point.c == '"' || point.c == '\'' { break }
+        end += point.len
+    }
+    while end > start {
+        let url = line[start..end]
+        let last = line.byte(end - 1)
+        match last {
+            '.' | ',' | ';' | ':' | '!' | '?' => ()
+            ')' if unbalanced(url, '(', ')') => ()
+            ']' if unbalanced(url, '[', ']') => ()
+            '}' if unbalanced(url, '{', '}') => ()
+            _ => break
+        }
+        end -= 1
+    }
+    end
+}
+
+priv fn word_start(line: str, start: u64) -> bool {
+    if start == 0 { return true }
+    let char = std.text.decode_char(line, line.floor_char_boundary(start - 1)).c
+    if std.text.is_alphanumeric(char) { return false }
+    match char {
+        '.' | '/' | '@' | '-' | '_' | ':' | '%' => false
+        _ => true
+    }
+}
+
+priv fn next_link(line: str, lower: str, from: u64) -> u64 {
+    let best = line.len()
+    for prefix in ["https://", "http://", "www.", "mailto:"] {
+        let at = from
+        while at < best {
+            let found = lower.find_from(prefix, at) catch { NotFound { .. } => break }
+            if found >= best { break }
+            if prefix.starts_with("http") || word_start(line, found) {
+                best = found
+                break
+            }
+            at = found + 1
+        }
+    }
+    best
+}
+
+priv fn linkify(line: str, mut context: RenderContext) -> str {
+    // Byte offsets in the ASCII-case-folded search string also index the original.
+    let bytes = std.bytes.Bytes.with_capacity(line.len())
+    for index in 0..line.len() {
+        let byte = line.byte(index)
+        bytes.push_byte(if byte >= 65 && byte <= 90 { byte + 32 } else { byte })
+    }
+    let lower = bytes.to_str() ?? line.clone()
+    let out = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    while from < line.len() {
+        let start = next_link(line, lower, from)
+        if start == line.len() { break }
+        let end = link_end(line, start)
+        let value = strip_format(line[start..end])
+        let website = lower[start..lower.len()].starts_with("www.")
+        let address = lower[start..lower.len()].starts_with("mailto:")
+        from = start + 1
+        if (website && value.len() <= 4) || (address && !value.contains("@")) { continue }
+        let target = if website { "https://$value" } else { value.clone() }
+        let token = href(mut context, target, [])
+        if token.is_empty() { continue }
+        out.push(escape(line[at..start].clone()))
+        out.push("<a href=\"$token\" rel=\"noopener noreferrer\">${escape(value)}</a>")
+        at = end
+        from = end
+    }
+    out.push(escape(line[at..line.len()].clone()))
+    out
+}
+
+priv fn plain(text: str, mut context: RenderContext) -> str {
+    let end = text.floor_char_boundary(std.num.min(text.len(), 1048576))
+    let lines = text[0..end].lines()
+    let out = ""
+    let index: u64 = 0
+    while index < lines.len() {
+        let quoted = lines[index].trim().starts_with(">")
+        let start = index
+        let block = ""
+        while index < lines.len() && lines[index].trim().starts_with(">") == quoted {
+            if index != start { block.push("\n") }
+            block.push(linkify(lines[index], mut context))
+            index += 1
+        }
+        if quoted { out.push("<details class=\"rm-quote\"><summary>Show quoted text (${index - start} lines)</summary>") }
+        out.push("<div class=\"rm-text\">$block</div>")
+        if quoted { out.push("</details>") }
+    }
+    out
+}

@@ -1,0 +1,208 @@
+namespace rune_mail.native
+
+@derive(Copy, Eq)
+pub enum Pane { Mailbox, Reader, Composer }
+
+@derive(Copy, Eq)
+pub enum Overlay { None, Search, Command, Help, Settings, Accounts, Labels, SavedSearches, SaveSearch, Snooze, DiscardDraft, Links, QuitDraft, SignOut, Attachments, Recovery }
+
+@derive(Copy, Eq)
+pub enum Effect { None, Reload, Open, OpenAdjacent, Compose, Scroll(i32), Quit }
+
+pub struct State {
+    pub pane: Pane = .Mailbox
+    pub overlay: Overlay = .None
+    pub scope: str = "INBOX"
+    pub query: str = ""
+    pub selected: u64 = 0
+    pub selected_id: str = ""
+    pub message: u64 = 0
+    pub compact: bool = false
+    pub dark: bool = false
+    pub visual_anchor: Option<u64> = .None
+    pub marked: Set<str> = Set.new()
+    pub notice: str = ""
+    pub intent: str = ""
+    pub label_intent: str = ""
+    pub expanded: Set<str> = Set.new()
+}
+
+pub fn scope_title(scope: str) -> str {
+    match scope {
+        "INBOX" => "Inbox",
+        "ALL" => "All Mail",
+        "STARRED" => "Starred",
+        "SENT" => "Sent",
+        "DRAFT" => "Drafts",
+        "SPAM" => "Spam",
+        "TRASH" => "Trash",
+        "SNOOZED" => "Snoozed",
+        _ => scope.clone(),
+    }
+}
+
+pub fn select_scope(mut s: State, scope: str) -> Effect {
+    s.pane = .Mailbox
+    s.overlay = .None
+    s.selected = 0
+    s.selected_id = ""
+    s.visual_anchor = .None
+    s.marked.clear()
+    s.query = ""
+    s.scope = scope.clone()
+    .Reload
+}
+
+pub fn open_row(mut s: State, row: u64, total: u64) -> Effect {
+    if row >= total { return .None }
+    s.selected = row
+    s.pane = .Reader
+    s.overlay = .None
+    s.visual_anchor = .None
+    s.message = 0
+    s.expanded.clear()
+    .Open
+}
+
+pub fn submit_search(mut s: State, input: str) -> Effect {
+    s.overlay = .None
+    let query = input.trim()
+    if query.is_empty() { return .None }
+    s.pane = .Mailbox
+    s.selected = 0
+    s.selected_id = ""
+    s.visual_anchor = .None
+    s.query = query
+    s.marked.clear()
+    .Reload
+}
+
+priv fn down(pos: u64, step: u64, total: u64) -> u64 {
+    if total == 0 { return 0 }
+    let last = total - 1
+    let start = std.num.min(pos, last)
+    start + std.num.min(step, last - start)
+}
+
+priv fn up(pos: u64, step: u64) -> u64 {
+    pos - std.num.min(step, pos)
+}
+
+pub fn cancel(mut s: State) -> Effect {
+    if s.overlay != .None {
+        s.overlay = .None
+    } else if s.visual_anchor.is_some() {
+        s.visual_anchor = .None
+    } else if s.pane != .Mailbox {
+        s.pane = .Mailbox
+    } else if !s.query.is_empty() {
+        let scope = s.scope.clone()
+        return select_scope(mut s, scope)
+    }
+    .None
+}
+
+pub fn update(mut s: State, action: str, count: u32, total: u64, messages: u64) -> Effect {
+    let step = std.num.max(count.to_u64(), 1)
+    let lines = std.num.min(step, 100000).to_i32()
+    s.notice = ""
+    match action {
+        "move_down" => { s.selected = down(s.selected, step, total) },
+        "move_up" => { s.selected = up(s.selected, step) },
+        "page_down" => {
+            if s.pane == .Reader { return .Scroll(lines * 510) }
+            s.selected = down(s.selected, step * 10, total)
+        },
+        "page_up" => {
+            if s.pane == .Reader { return .Scroll(-lines * 510) }
+            s.selected = up(s.selected, step * 10)
+        },
+        "half_page_down" => {
+            if s.pane == .Reader { return .Scroll(lines * 255) }
+            s.selected = down(s.selected, step * 5, total)
+        },
+        "half_page_up" => {
+            if s.pane == .Reader { return .Scroll(-lines * 255) }
+            s.selected = up(s.selected, step * 5)
+        },
+        "top" => {
+            if s.pane == .Reader { return .Scroll(-2000000000) }
+            s.selected = 0
+        },
+        "bottom" => {
+            if s.pane == .Reader { return .Scroll(2000000000) }
+            s.selected = down(0, total, total)
+        },
+        "open_thread" => {
+            let row = s.selected
+            return open_row(mut s, row, total)
+        },
+        "next_thread" => {
+            let row = down(s.selected, step, total)
+            if open_row(mut s, row, total) == .Open { return .OpenAdjacent }
+        },
+        "prev_thread" => {
+            let row = up(s.selected, step)
+            if open_row(mut s, row, total) == .Open { return .OpenAdjacent }
+        },
+        "next_message" => { s.message = down(s.message, step, messages) },
+        "prev_message" => { s.message = up(s.message, step) },
+        "scroll_down" => { return .Scroll(lines * 44) },
+        "scroll_up" => { return .Scroll(-lines * 44) },
+        "back_to_list" | "exit_mode" | "close_composer" | "cancel" => { return cancel(mut s) },
+        "go_inbox" => { return select_scope(mut s, "INBOX") },
+        "go_starred" => { return select_scope(mut s, "STARRED") },
+        "go_sent" => { return select_scope(mut s, "SENT") },
+        "go_all_mail" => { return select_scope(mut s, "ALL") },
+        "go_drafts" => { return select_scope(mut s, "DRAFT") },
+        "go_snoozed" => { return select_scope(mut s, "SNOOZED") },
+        "choose_label" | "go_label" | "label" | "move" => {
+            s.label_intent = action.clone()
+            s.overlay = .Labels
+        },
+        "search" => { s.overlay = .Search },
+        "command" | "command_line" | "palette" => { s.overlay = .Command },
+        "help" => { s.overlay = .Help },
+        "accounts" => { s.overlay = .Accounts },
+        "saved_searches" => { s.overlay = .SavedSearches },
+        "visual_select" => { s.visual_anchor = .Some(s.selected) },
+        "mark_thread" => {
+            if !s.selected_id.is_empty() {
+                let id = s.selected_id.clone()
+                if s.marked.contains(id) { let _ = s.marked.remove(id) }
+                else { let _ = s.marked.insert(move id) }
+            }
+        },
+        "compose" | "reply" | "reply_all" | "forward" => {
+            s.intent = action.clone()
+            s.overlay = .None
+            return .Compose
+        },
+        "quit" => { return .Quit },
+        _ => {},
+    }
+    .None
+}
+
+test "counted navigation clamps to the mailbox and reader stays on selected thread" {
+    let s = State {}
+    assert update(mut s, "move_down", 50, 5, 0) == .None
+    assert s.selected == 4
+    assert update(mut s, "open_thread", 1, 5, 0) == .Open
+    assert s.pane == .Reader
+    assert update(mut s, "next_message", 5, 5, 3) == .None
+    assert s.message == 2
+    assert update(mut s, "scroll_up", 1, 5, 3) == .Scroll(-44)
+    assert update(mut s, "half_page_down", 2, 5, 3) == .Scroll(510)
+    assert s.message == 2
+    assert update(mut s, "back_to_list", 1, 5, 3) == .None
+    assert s.pane == .Mailbox && s.selected == 4
+}
+
+test "search and mailbox changes reset selection" {
+    let s = State { selected: 3 }
+    assert submit_search(mut s, "  invoice  ") == .Reload
+    assert s.query == "invoice" && s.selected == 0
+    assert update(mut s, "go_starred", 1, 9, 0) == .Reload
+    assert s.query == "" && s.scope == "STARRED"
+}

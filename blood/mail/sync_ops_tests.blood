@@ -1,0 +1,28 @@
+namespace mail
+
+test "mail action batches only the recorded message IDs" {
+    let op = PendingOp {
+        id: 1, group: 2, kind: "archive", thread_id: "thread", target: .None, label: .None,
+        messages: [PendingMessage { id: "original", base: ["INBOX"] }],
+        adds: [], removes: [], attempts: 0
+    }
+    let req = op_request(op)?
+    assert req.route == "messages/batchModify"
+    assert req.body == "{\"ids\":[\"original\"],\"addLabelIds\":[],\"removeLabelIds\":[\"INBOX\"]}"
+    let (labels, history) = decode_op_response(op, req, HttpResponse { status: 204, body: "" })?
+    assert labels.is_empty()
+    assert history.is_none()
+}
+
+test "a successful remote action with an unparseable body remains confirmed" {
+    let op = PendingOp {
+        id: 1, group: 2, kind: "trash", thread_id: "thread", target: .None, label: .None,
+        messages: [PendingMessage { id: "original", base: ["INBOX"] }],
+        adds: [], removes: [], attempts: 0
+    }
+    let req = op_request(op)?
+    assert req.route == "threads/thread/trash"
+    let (labels, history) = decode_op_response(op, req, HttpResponse { status: 200, body: "{" })?
+    assert labels.is_empty()
+    assert history.is_none()
+}

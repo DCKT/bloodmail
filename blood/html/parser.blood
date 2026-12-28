@@ -1,0 +1,28 @@
+namespace rune_mail.html
+
+pub extern service Parser {
+    fn parse(@ptr input: [u8], length: i32) -> u64 = "rmail_html_parse"
+    fn free(doc: u64) = "rmail_html_free"
+    fn root(doc: u64) -> u64 = "rmail_html_root"
+    fn child(node: u64) -> u64 = "rmail_html_child"
+    fn sibling(node: u64) -> u64 = "rmail_html_next"
+    fn is_element(node: u64) -> i32 = "rmail_html_is_element"
+    fn name(node: u64) -> u64 = "rmail_html_node_name"
+    fn text(node: u64) -> u64 = "rmail_html_text"
+    fn attribute_count(node: u64) -> u64 = "rmail_html_attribute_count"
+    fn attribute_name(node: u64, index: u64) -> u64 = "rmail_html_attr_name"
+    fn attribute_value(node: u64, index: u64) -> u64 = "rmail_html_attr_value"
+    fn free_string(value: u64) = "rmail_html_free_string"
+    fn length(raw: u64) -> u64 = "rmail_html_length"
+    fn copy(@ptr mut out: [u8], raw: u64, size: u64) -> u64 = "memcpy"
+}
+
+priv fn read_string(raw: u64) -> str needs { Parser } {
+    if raw == 0 { return "" }
+    defer Parser.free_string(raw)
+    let size = Parser.length(raw)
+    if size == 0 { return "" }
+    let bytes = Vec.filled<u8>(size, 0)
+    let _ = Parser.copy(mut bytes, raw, size)
+    std.text.from_utf8(bytes) ?? ""
+}

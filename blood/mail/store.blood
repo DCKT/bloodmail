@@ -1,0 +1,241 @@
+namespace mail
+
+@derive(std.Json)
+pub struct ThreadSummary {
+    pub id: str
+    pub subject: str
+    pub snippet: str
+    pub senders: str
+    pub last_date: i64
+    pub message_count: u64
+    pub unread_count: u64
+}
+
+@derive(std.Json)
+pub struct Message {
+    pub id: str
+    pub thread_id: str
+    pub internal_date: i64
+    pub snippet: str
+    pub subject: str
+    pub from_addr: str
+    pub to_addr: str
+    pub cc_addr: str
+    pub date_header: str
+    pub has_body: bool
+    pub text: Option<str>
+    /// Untrusted HTML must pass through the application's sanitizer.
+    pub html: Option<str>
+    pub attachment_names: Vec<str>
+    pub labels: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Label {
+    pub id: str
+    pub name: str
+    pub kind: str
+}
+
+@derive(std.Json)
+pub struct SearchHit {
+    pub thread: ThreadSummary
+    pub excerpt: str
+}
+
+@derive(std.Json)
+pub struct Cursor {
+    pub last_date: i64
+    pub thread_id: str
+}
+
+priv struct Listing {
+    priv source: str
+    priv date: str
+    priv id: str
+    priv unread: str
+    priv condition: str
+}
+
+priv fn listing(scope: str) -> Listing {
+    if scope == "ALL" {
+        return Listing {
+            source: "threads t"
+            date: "t.last_date"
+            id: "t.id"
+            unread: "t.unread_count"
+            condition: "?1 IS NULL AND EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id
+                AND NOT EXISTS (SELECT 1 FROM message_labels l WHERE l.message_id = m.id
+                    AND l.label_id IN ('SPAM', 'TRASH', 'DRAFT')))"
+        }
+    }
+    let unread = if scope == "SPAM" || scope == "TRASH" {
+        "(SELECT COUNT(*) FROM messages m
+            JOIN message_labels folder ON folder.message_id = m.id AND folder.label_id = ?1
+            JOIN message_labels unread ON unread.message_id = m.id AND unread.label_id = 'UNREAD'
+            WHERE m.thread_id = t.id)"
+    } else { "t.unread_count" }
+    let condition = if scope == "INBOX" || scope == "SPAM" || scope == "TRASH" {
+        "tl.label_id = ?1"
+    } else {
+        "tl.label_id = ?1 AND EXISTS (SELECT 1 FROM messages m
+            JOIN message_labels membership ON membership.message_id = m.id AND membership.label_id = ?1
+            WHERE m.thread_id = tl.thread_id AND NOT EXISTS (SELECT 1 FROM message_labels hidden
+                WHERE hidden.message_id = m.id AND hidden.label_id IN ('SPAM', 'TRASH')))"
+    }
+    Listing {
+        source: "thread_labels tl JOIN threads t ON t.id = tl.thread_id"
+        date: "tl.last_date"
+        id: "tl.thread_id"
+        unread
+        condition
+    }
+}
+
+priv fn bind_scope(stmt: Statement, scope: str) needs { Sqlite } fails { Error } {
+    if scope == "ALL" { check(Sqlite.bind_null(stmt, 1))? }
+    else { bind_text(stmt, 1, scope)? }
+}
+
+priv fn summary(stmt: Statement) -> ThreadSummary needs { Sqlite } fails { Error } {
+    ThreadSummary {
+        id: text(stmt, 0)?
+        subject: text(stmt, 1)?
+        snippet: text(stmt, 2)?
+        senders: text(stmt, 3)?
+        last_date: Sqlite.column_int(stmt, 4)
+        message_count: Sqlite.column_int(stmt, 5).to_u64()
+        unread_count: Sqlite.column_int(stmt, 6).to_u64()
+    }
+}
+
+priv fn summaries(stmt: Statement) -> Vec<ThreadSummary> needs { Sqlite } fails { Error } {
+    let rows = Vec.new<ThreadSummary>()
+    while step(stmt)? { rows.push(summary(stmt)?) }
+    rows
+}
+
+priv fn Listing.select(l: Listing) -> str {
+    "SELECT t.id, t.subject, t.snippet, t.senders, ${l.date}, t.message_count, ${l.unread}
+        FROM ${l.source} WHERE ${l.condition}"
+}
+
+pub fn list(db: Database, scope: str, limit: u64, offset: u64) -> Vec<ThreadSummary> needs { Sqlite } fails { Error } {
+    let l = listing(scope)
+    let stmt = prepare(db, "${l.select()} ORDER BY ${l.date} DESC, ${l.id} DESC LIMIT ?2 OFFSET ?3")?
+    defer finish(stmt)
+    bind_scope(stmt, scope)?
+    check(Sqlite.bind_int(stmt, 2, limit.to_i64()))?
+    check(Sqlite.bind_int(stmt, 3, offset.to_i64()))?
+    summaries(stmt)?
+}
+
+pub fn list_after(db: Database, scope: str, limit: u64, cursor: Cursor) -> Vec<ThreadSummary> needs { Sqlite } fails { Error } {
+    let l = listing(scope)
+    let stmt = prepare(db, "${l.select()} AND (${l.date}, ${l.id}) < (?2, ?3)
+        ORDER BY ${l.date} DESC, ${l.id} DESC LIMIT ?4")?
+    defer finish(stmt)
+    bind_scope(stmt, scope)?
+    check(Sqlite.bind_int(stmt, 2, cursor.last_date))?
+    bind_text(stmt, 3, cursor.thread_id)?
+    check(Sqlite.bind_int(stmt, 4, limit.to_i64()))?
+    summaries(stmt)?
+}
+
+pub fn count(db: Database, scope: str) -> u64 needs { Sqlite } fails { Error } {
+    let l = listing(scope)
+    let stmt = prepare(db, "SELECT COUNT(*) FROM ${l.source} WHERE ${l.condition}")?
+    defer finish(stmt)
+    bind_scope(stmt, scope)?
+    if !step(stmt)? { fail Error.InvalidData }
+    Sqlite.column_int(stmt, 0).to_u64()
+}
+
+pub fn unread_count(db: Database, scope: str) -> u64 needs { Sqlite } fails { Error } {
+    let l = listing(scope)
+    let stmt = prepare(db, "SELECT COUNT(*) FROM ${l.source} WHERE ${l.condition} AND ${l.unread} > 0")?
+    defer finish(stmt)
+    bind_scope(stmt, scope)?
+    if !step(stmt)? { fail Error.InvalidData }
+    Sqlite.column_int(stmt, 0).to_u64()
+}
+
+pub fn inbox_summary(db: Database, id: str) -> Option<ThreadSummary> needs { Sqlite } fails { Error } {
+    let inbox = listing("INBOX")
+    let stmt = prepare(db, "${inbox.select()} AND ${inbox.id} = ?2")?
+    defer finish(stmt)
+    bind_scope(stmt, "INBOX")?
+    bind_text(stmt, 2, id)?
+    if step(stmt)? { .Some(summary(stmt)?) } else { .None }
+}
+
+pub fn thread_summary(db: Database, id: str) -> Option<ThreadSummary> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT id, subject, snippet, senders, last_date, message_count, unread_count FROM threads WHERE id = ?")?
+    defer finish(stmt)
+    bind_text(stmt, 1, id)?
+    if step(stmt)? { .Some(summary(stmt)?) } else { .None }
+}
+
+priv fn message_labels(db: Database, id: str) -> Vec<str> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT label_id FROM message_labels WHERE message_id = ? ORDER BY label_id")?
+    defer finish(stmt)
+    bind_text(stmt, 1, id)?
+    let out = Vec.new<str>()
+    while step(stmt)? { out.push(text(stmt, 0)?) }
+    out
+}
+
+pub fn thread(db: Database, id: str) -> Vec<Message> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT m.id, m.thread_id, m.internal_date, m.snippet, m.subject, m.from_addr,
+        m.to_addr, m.cc_addr, m.date_header, b.message_id IS NOT NULL, b.text, b.html_unsanitized, b.attachment_names
+        FROM messages m LEFT JOIN bodies b ON b.message_id = m.id
+        WHERE m.thread_id = ? ORDER BY m.internal_date, m.seq")?
+    defer finish(stmt)
+    bind_text(stmt, 1, id)?
+    let rows = Vec.new<Message>()
+    while step(stmt)? {
+        let message = text(stmt, 0)?
+        rows.push(Message {
+            labels: message_labels(db, message)?
+            id: message
+            thread_id: text(stmt, 1)?
+            internal_date: Sqlite.column_int(stmt, 2)
+            snippet: text(stmt, 3)?
+            subject: text(stmt, 4)?
+            from_addr: text(stmt, 5)?
+            to_addr: text(stmt, 6)?
+            cc_addr: text(stmt, 7)?
+            date_header: text(stmt, 8)?
+            has_body: Sqlite.column_int(stmt, 9) != 0
+            text: optional_text(stmt, 10)?
+            html: optional_text(stmt, 11)?
+            attachment_names: text(stmt, 12)?.lines()
+        })
+    }
+    rows
+}
+
+pub fn labels(db: Database) -> Vec<Label> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT id, name, kind FROM labels ORDER BY name")?
+    defer finish(stmt)
+    let out = Vec.new<Label>()
+    while step(stmt)? {
+        out.push(Label { id: text(stmt, 0)?, name: text(stmt, 1)?, kind: text(stmt, 2)? })
+    }
+    out
+}
+
+pub fn account(db: Database) -> Option<str> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT value FROM sync_state WHERE key = 'account'")?
+    defer finish(stmt)
+    if step(stmt)? { .Some(text(stmt, 0)?) } else { .None }
+}
+
+pub fn raw_message(db: Database, id: str) -> Option<Vec<u8>> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT raw FROM bodies WHERE message_id = ?")?
+    defer finish(stmt)
+    bind_text(stmt, 1, id)?
+    if !step(stmt)? || Sqlite.column_type(stmt, 0) == 5 { return .None }
+    let value = Sqlite.column_blob(stmt, 0)
+    .Some(copy_column(value, Sqlite.column_bytes(stmt, 0)))
+}

@@ -1,0 +1,143 @@
+namespace rune_mail.compose
+
+@derive(Copy, Eq, Ord, Show)
+pub enum TextStyle {
+    Bold
+    Italic
+    Underline
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub struct FormatRange {
+    pub start: u64
+    pub end: u64
+    pub style: TextStyle
+}
+
+pub fn FormatRange.valid_for(mark: FormatRange, text: str) -> bool {
+    mark.start < mark.end && mark.end <= text.len() &&
+        text.is_char_boundary(mark.start) && text.is_char_boundary(mark.end)
+}
+
+@derive(Copy)
+priv struct Change {
+    priv start: u64
+    priv old_end: u64
+    priv suffix: u64
+}
+
+priv fn changed_span(old: str, new: str) -> Change {
+    let prefix: u64 = 0
+    let shared = std.num.min(old.len(), new.len())
+    while prefix < shared && old.byte(prefix) == new.byte(prefix) { prefix += 1 }
+    prefix = old.floor_char_boundary(prefix)
+    let suffix: u64 = 0
+    while suffix < shared - prefix && old.byte(old.len() - suffix - 1) == new.byte(new.len() - suffix - 1) {
+        suffix += 1
+    }
+    while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
+        suffix -= 1
+    }
+    Change { start: prefix, old_end: old.len() - suffix, suffix }
+}
+
+priv fn union_marks(marks: [FormatRange]) -> Vec<FormatRange> {
+    let sorted = marks.to_vec()
+    sorted.sort_by { a, b =>
+        if a.style < b.style { .Less } else if a.style > b.style { .Greater }
+        else if a.start < b.start { .Less } else if a.start > b.start { .Greater }
+        else { .Equal }
+    }
+    let merged: Vec<FormatRange> = []
+    for mark in sorted {
+        if mark.start >= mark.end { continue }
+        if merged.len() > 0 {
+            let last = merged.len() - 1
+            if merged[last].style == mark.style && merged[last].end >= mark.start {
+                merged[last].end = std.num.max(merged[last].end, mark.end)
+                continue
+            }
+        }
+        merged.push(mark)
+    }
+    merged.sort()
+    merged
+}
+
+priv fn update_formatting(mut editor: Composer, change: Change, length: u64) -> u64 {
+    let next_end = length - change.suffix
+    let marks: Vec<FormatRange> = []
+    for mark in editor.draft.formatting {
+        if mark.start < change.start {
+            marks.push(FormatRange { start: mark.start, end: std.num.min(mark.end, change.start), style: mark.style })
+        }
+        if mark.end > change.old_end {
+            let remaining_start = std.num.max(mark.start, change.old_end) - change.old_end
+            marks.push(FormatRange {
+                start: next_end + remaining_start,
+                end: next_end + mark.end - change.old_end,
+                style: mark.style,
+            })
+        }
+    }
+    if next_end > change.start {
+        for style in editor.typing {
+            marks.push(FormatRange { start: change.start, end: next_end, style })
+        }
+    }
+    editor.draft.formatting = union_marks(marks)
+    next_end
+}
+
+priv fn clear_marks(marks: [FormatRange], start: u64, end: u64, style: Option<TextStyle>) -> Vec<FormatRange> {
+    let kept: Vec<FormatRange> = []
+    for mark in marks {
+        if mark.end <= start || mark.start >= end || (style.is_some() && style != .Some(mark.style)) {
+            kept.push(mark)
+        } else {
+            if mark.start < start { kept.push(FormatRange { start: mark.start, end: start, style: mark.style }) }
+            if mark.end > end { kept.push(FormatRange { start: end, end: mark.end, style: mark.style }) }
+        }
+    }
+    kept
+}
+
+pub fn Composer.toggle_style(mut editor: Composer, style: TextStyle) {
+    let start = editor.caret.start()
+    let end = editor.caret.end()
+    if start == end {
+        let styles: Vec<TextStyle> = []
+        for active in editor.typing {
+            if active != style { styles.push(active) }
+        }
+        if styles.len() == editor.typing.len() { styles.push(style) }
+        editor.typing = move styles
+        return
+    }
+    let fully_marked = for mark in editor.draft.formatting {
+        if mark.style == style && mark.start <= start && mark.end >= end { break true }
+    } else { false }
+    checkpoint(mut editor, .Body)
+    if fully_marked {
+        editor.draft.formatting = clear_marks(editor.draft.formatting, start, end, .Some(style))
+    } else {
+        let marks = editor.draft.formatting.clone()
+        marks.push(FormatRange { start, end, style })
+        editor.draft.formatting = union_marks(marks)
+    }
+    editor.dirty = true
+}
+
+pub fn Composer.clear_formatting(mut editor: Composer) {
+    let start = editor.caret.start()
+    let end = editor.caret.end()
+    if start != end {
+        let marks = clear_marks(editor.draft.formatting, start, end, .None)
+        if marks != editor.draft.formatting {
+            checkpoint(mut editor, .Body)
+            editor.draft.formatting = move marks
+            editor.dirty = true
+        }
+    }
+    editor.typing.clear()
+}

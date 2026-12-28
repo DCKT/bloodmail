@@ -1,0 +1,318 @@
+namespace rune_mail.native
+
+@derive(std.Json)
+priv struct FormChange {
+    field: str
+    value: str
+    start: u64 = 0
+    end: u64 = 0
+}
+
+@derive(std.Json)
+pub struct FormMark {
+    pub start: u64
+    pub end: u64
+    pub style: str
+}
+
+@derive(std.Json)
+pub struct Form {
+    pub id: str
+    pub to: str
+    pub cc: str
+    pub bcc: str
+    pub subject: str
+    pub body: str
+    pub focus: str
+    pub start: u64
+    pub end: u64
+    pub normal: bool
+    pub position: str
+    pub formatting: Vec<FormMark>
+    pub attachments: Vec<str>
+}
+
+priv fn composer_view(app: App) -> Form {
+    let draft = app.editor.snapshot()
+    let selection = app.editor.selection()
+    let formatting: Vec<FormMark> = []
+    let attachments: Vec<str> = []
+    for mark in draft.formatting {
+        let style = match mark.style {
+            .Bold => "bold",
+            .Italic => "italic",
+            .Underline => "underline",
+        }
+        formatting.push(FormMark { start: mark.start, end: mark.end, style })
+    }
+    for file in draft.attachments { attachments.push(file.filename.clone()) }
+    Form {
+        id: app.draft_id.clone(), to: draft.to.clone(), cc: draft.cc.clone(), bcc: draft.bcc.clone(),
+        subject: draft.subject.clone(), body: draft.body.clone(), focus: app.editor.field().label(),
+        start: selection.start(), end: selection.end(), normal: app.draft_normal,
+        position: app.editor.position(), formatting, attachments,
+    }
+}
+
+priv fn composer_change(mut app: App, text: str, edit: bool) needs { std.sys.Clock } {
+    if app.state.pane != .Composer { return }
+    let change = std.json.decode<FormChange>(text) ?? return
+    let field: rune_mail.compose.Field = match change.field {
+        "To" => .To,
+        "Cc" => .Cc,
+        "Bcc" => .Bcc,
+        "Subject" => .Subject,
+        "Body" => .Body,
+        _ => { return },
+    }
+    app.editor.focus(field)
+    if field != .Body { app.draft_normal = false }
+    if edit {
+        app.edit_failed = false
+        app.editor.edit(field, change.value)
+        app.draft_changed = now_ms()
+    }
+    app.editor.select(rune_mail.compose.Selection { anchor: change.start, head: change.end })
+}
+
+priv fn open_composer(mut app: App) needs { mail.Sqlite, Platform } fails { mail.Error } {
+    let id = uuid()
+    let intent = app.state.intent.clone()
+    let editor = rune_mail.compose.Composer.new()
+    let target = if intent == "undo_send" { Route { path: app.send_path.clone(), id: app.draft_id.clone(), owner: app.draft_owner.clone() } }
+        else if intent == "compose" { Route { path: app.path.clone(), owner: app.account.clone() } }
+        else { route(app, app.state.selected_id) }
+    let own_db = mail.open(target.path)?
+    defer mail.close(move own_db)
+    if intent == "edit" || intent == "undo_send" {
+        id = target.id.clone()
+        let .Some(saved) = mail.draft(own_db, id)? else { return }
+        let draft = rune_mail.compose.Draft.from_mail(saved) catch {
+            rune_mail.compose.ComposeError { message } => {
+                app.state.notice = message
+                return
+            },
+        }
+        editor = rune_mail.compose.Composer.open(move draft, .Body)
+    } else if intent == "reply" || intent == "reply_all" || intent == "forward" {
+        let source_messages = if app.state.pane == .Reader { app.messages.clone() }
+            else { mail.thread(own_db, target.id)? }
+        if source_messages.is_empty() { return }
+        let index = if app.state.pane == .Reader { app.state.message } else { source_messages.len() - 1 }
+        let .Some(msg) = source_messages.get_view(index) else { return }
+        let forward_files = intent == "forward" && !msg.attachment_names.is_empty()
+        let received = received_message(own_db, msg.id, !forward_files)?
+        let attachments: Vec<rune_mail.compose.Attachment> = if forward_files {
+            received_forward(received, msg.attachment_names) catch {
+                rune_mail.compose.ComposeError { message } => {
+                    app.state.notice = message
+                    return
+                }
+            }
+        } else { [] }
+        let original = rune_mail.compose.Original {
+            thread_id: msg.thread_id.clone(), message_id: msg.id.clone(), internet_id: received.internet_id.clone(),
+            reply_to: received.reply_to.clone(), references: received.references.clone(), attachments: move attachments,
+            from: if received.from.is_empty() { msg.from_addr.clone() } else { received.from.clone() },
+            to: if received.to.is_empty() { msg.to_addr.clone() } else { received.to.clone() },
+            cc: if received.cc.is_empty() { msg.cc_addr.clone() } else { received.cc.clone() }, subject: msg.subject.clone(),
+            date: msg.date_header.clone(), text: (msg.text ?? msg.snippet).clone(),
+        }
+        let own = [target.owner.clone()]
+        let draft = if intent == "forward" { rune_mail.compose.Draft.forward(original) }
+            else { rune_mail.compose.Draft.reply(original, own, intent == "reply_all") }
+        editor = rune_mail.compose.Composer.open(move draft, if intent == "forward" { .To } else { .Body })
+    }
+    if intent != "edit" && intent != "undo_send" { insert_signature(mut editor, app, target.owner, target.path) }
+    app.draft_owner = target.owner.clone()
+    app.draft_path = target.path.clone()
+    app.edit_failed = false
+    app.draft_return = app.state.pane
+    app.draft_id = id
+    app.editor = editor
+    app.draft_normal = false
+    app.draft_changed = 0
+    app.state.pane = .Composer
+    app.keys.reset()
+}
+
+priv fn persist_composer(mut app: App, send: bool) -> bool needs { mail.Sqlite, std.sys.Clock } fails { mail.Error } {
+    if app.edit_failed {
+        app.state.notice = "Could not save an incomplete edit"
+        return false
+    }
+    if !app.can_write {
+        app.state.notice = if send { "Sending unavailable offline" } else { "Saving drafts unavailable offline" }
+        return false
+    }
+    let draft = app.editor.snapshot()
+    if send {
+        draft.validate() catch { rune_mail.compose.ComposeError { message } => {
+            app.state.notice = message
+            return false
+        } }
+    }
+    let now = now_ms()
+    let value = draft.to_mail(app.draft_id, now)
+    let writer = mail.open_writer(app.draft_path)?
+    defer mail.close(move writer)
+    if send {
+        let id = "${std.sys.Clock.wall().ns.to_u64()}"
+        mail.queue_send(writer, value, now, id, now + app.preferences.send_delay.to_i64() * 1000)?
+        app.send_id = id
+        app.send_path = app.draft_path.clone()
+        app.state.notice = "Sending in ${app.preferences.send_delay}s · Undo"
+    } else {
+        mail.save_draft(writer, value, now)?
+    }
+    app.editor.mark_saved()
+    app.draft_changed = 0
+    true
+}
+
+priv fn close_composer(mut app: App) {
+    app.state.pane = app.draft_return
+    app.state.overlay = .None
+    app.draft_normal = false
+    app.draft_id = ""
+    app.draft_changed = 0
+    app.keys.reset()
+}
+
+priv fn composer_action(mut app: App, action: str) -> Effect
+    needs { mail.Sqlite, Platform, std.sys.Clock } fails { mail.Error } {
+    match action {
+        "send" => {
+            if persist_composer(mut app, true)? { close_composer(mut app) }
+        },
+        "save_draft" | "close_composer" => {
+            if !app.editor.dirty || persist_composer(mut app, false)? {
+                close_composer(mut app)
+                app.state.notice = "Draft saved"
+            }
+        },
+        "discard" => {
+            app.state.overlay = .DiscardDraft
+        },
+        "discard_draft_confirm" => {
+            if app.can_write {
+                let writer = mail.open_writer(app.draft_path)?
+                defer mail.close(move writer)
+                let _ = mail.delete_draft(writer, app.draft_id, now_ms())?
+            }
+            close_composer(mut app)
+            app.state.notice = "Draft discarded"
+        },
+        "format_bold" => { app.editor.toggle_style(.Bold) },
+        "format_italic" => { app.editor.toggle_style(.Italic) },
+        "format_underline" => { app.editor.toggle_style(.Underline) },
+        "clear_formatting" => { app.editor.clear_formatting() },
+        "undo" => { let _ = app.editor.undo() },
+        "redo" => { let _ = app.editor.redo() },
+        "composer_tab" => { let _ = app.editor.next_field(false) },
+        "composer_backtab" => { let _ = app.editor.next_field(true) },
+        "attach_files" => { Platform.pick_attachments() },
+        _ => {},
+    }
+    if action.starts_with("remove_attachment/") {
+        let index = std.num.parse_u64(action[18..action.len()]) ?? std.u64.MAX
+        let _ = app.editor.remove_attachment(index)
+    }
+    if app.state.pane != .Composer && app.state.pane == .Mailbox && app.state.scope == "DRAFT" { return .Reload }
+    if app.editor.dirty && app.draft_changed == 0 { app.draft_changed = now_ms() }
+    .None
+}
+
+priv fn composer_key(mut app: App, key: str, now: u64) -> Effect
+    needs { mail.Sqlite, Platform, std.sys.Clock } fails { mail.Error } {
+    if key == "<Tab>" { return composer_action(mut app, "composer_tab")? }
+    if key == "<S-Tab>" { return composer_action(mut app, "composer_backtab")? }
+    if key == "<Esc>" || key == "<C-[>" {
+        if app.keys.preset() == .Vim && app.editor.field() == .Body && !app.draft_normal {
+            app.draft_normal = true
+            app.keys.reset()
+            return .None
+        }
+        return composer_action(mut app, "close_composer")?
+    }
+    let direct = match key {
+        "<D-s>" => "save_draft",
+        "<D-b>" => "format_bold",
+        "<D-i>" => "format_italic",
+        "<D-u>" => "format_underline",
+        "<D-\\>" => "clear_formatting",
+        "<D-z>" => "undo",
+        "<D-S-z>" => "redo",
+        _ => "",
+    }
+    if !direct.is_empty() { return composer_action(mut app, direct)? }
+    let current = if app.draft_normal { rune_mail.keymap.Mode.Normal } else { rune_mail.keymap.Mode.Insert }
+    let outcome = app.keys.feed_notation(current, .Composer, key, now) ?? .Unbound
+    if outcome is .Action(action, count) {
+        let motion = app.draft_normal && app.editor.motion(action, count.to_u64())
+        if action == .EnterInsert || action == .BodyAppend || action == .BodyAppendEnd || action == .BodyInsertStart {
+            app.draft_normal = false
+        }
+        if !motion { return composer_action(mut app, action.name())? }
+    }
+    .None
+}
+
+priv fn attachments(mut app: App, text: str) needs { Platform, std.sys.Clock } {
+    if app.state.pane != .Composer { return }
+    let paths = std.json.decode<Vec<str>>(text) ?? return
+    let files: Vec<rune_mail.compose.Attachment> = []
+    let remaining: u64 = 20971520
+    for path in paths {
+        let buffer = Vec.filled<u8>(remaining + 1, 0)
+        let size = Platform.read_private(std.bytes.of_str(path), mut buffer.items.slice_mut(0, remaining + 1))
+        if size < 0 {
+            app.state.notice = "Could not read attachment or size limit exceeded"
+            return
+        }
+        let split = path.rfind("/") ?? 0
+        let name = path[split + 1..path.len()].clone()
+        let bytes = buffer.slice(0, size.to_u64())
+        remaining -= size.to_u64()
+        files.push(rune_mail.compose.Attachment { filename: name, content_type: "application/octet-stream", bytes })
+    }
+    app.editor.add_attachments(files) catch {
+        rune_mail.compose.ComposeError { message } => {
+            app.state.notice = message
+            return
+        },
+    }
+    app.draft_changed = now_ms()
+}
+
+priv fn compose_mailto(mut app: App, url: str) -> Effect needs { Platform } {
+    if app.state.pane == .Composer { return .None }
+    let .Some(draft) = parse_mailto(url) else {
+        app.state.notice = "Invalid mailto link"
+        return .None
+    }
+    if app.unified {
+        app.pending_mailto = url.clone()
+        app.state.intent = ""
+        app.state.overlay = .Accounts
+        app.state.notice = "Choose a sender"
+        return .None
+    }
+    if app.live && !app.can_write { return .None }
+    let target = Route { path: app.path.clone(), owner: app.account.clone() }
+    let editor = rune_mail.compose.Composer.open(move draft, .To)
+    insert_signature(mut editor, app, target.owner, target.path)
+    app.draft_owner = target.owner.clone()
+    app.draft_path = target.path.clone()
+    app.edit_failed = false
+    app.draft_return = app.state.pane
+    app.draft_id = uuid()
+    app.editor = editor
+    app.editor.dirty = true
+    app.draft_normal = false
+    app.draft_changed = 0
+    app.state.pane = .Composer
+    app.state.overlay = .None
+    app.keys.reset()
+    .None
+}

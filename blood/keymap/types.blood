@@ -1,0 +1,95 @@
+namespace rune_mail.keymap
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Mode {
+    Normal
+    Visual
+    Insert
+    Command
+    Hint
+}
+
+pub fn Mode.name(mode: Mode) -> str {
+    match mode {
+        .Normal => "normal"
+        .Visual => "visual"
+        .Insert => "insert"
+        .Command => "command"
+        .Hint => "hint"
+    }
+}
+
+pub fn Mode.from_name(name: str) -> Option<Mode> {
+    match name {
+        "normal" => .Some(.Normal)
+        "visual" => .Some(.Visual)
+        "insert" => .Some(.Insert)
+        "command" => .Some(.Command)
+        "hint" => .Some(.Hint)
+        _ => .None
+    }
+}
+
+pub fn Mode.passthrough(mode: Mode) -> bool {
+    mode == .Insert || mode == .Command || mode == .Hint
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Context {
+    List
+    Reader
+    Composer
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum Scope {
+    Global
+    Mail
+    List
+    Reader
+    Composer
+}
+
+pub fn Scope.from_name(name: str) -> Option<Scope> {
+    match name {
+        "global" => .Some(.Global)
+        "mail" => .Some(.Mail)
+        "list" => .Some(.List)
+        "reader" => .Some(.Reader)
+        "composer" => .Some(.Composer)
+        _ => .None
+    }
+}
+
+priv fn scope_priority(scope: Scope, context: Context) -> u8 {
+    match scope {
+        .Global => 1
+        .Mail => if context == .Composer { 0 } else { 2 }
+        .List => if context == .List { 3 } else { 0 }
+        .Reader => if context == .Reader { 3 } else { 0 }
+        .Composer => if context == .Composer { 3 } else { 0 }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Preset {
+    Vim
+    Gmail
+}
+
+pub fn Preset.name(preset: Preset) -> str {
+    if preset == .Vim { "vim" } else { "gmail" }
+}
+
+pub fn Preset.from_name(name: str) -> Option<Preset> {
+    match name {
+        "vim" => .Some(.Vim)
+        "gmail" => .Some(.Gmail)
+        _ => .None
+    }
+}
+
+@derive(Show)
+pub struct KeymapError {
+    pub message: str
+}

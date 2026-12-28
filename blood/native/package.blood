@@ -1,0 +1,19 @@
+Package {
+    name: "rune_mail.native"
+    version: "0.1.0"
+    entry: "rune_mail.native.main"
+    deps: [
+        Dep { name: "rune_mail.keymap", source: .Path { path: "../keymap" } }
+        Dep { name: "rune_mail.compose", source: .Path { path: "../compose" } }
+        Dep { name: "rune_mail.html", source: .Path { path: "../html" }, allow_ffi: true }
+        Dep { name: "mail", source: .Path { path: "../mail" }, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["rmail_fixture_path_ok", "rmail_temp_directory", "rmail_tree_write", "rmail_ui_open", "rmail_run_worker", "rmail_demo_path", "rmail_demo_cleanup", "rmail_notification_settings", "rmail_notify", "rmail_search", "rmail_changed", "rmail_fetch_body", "rmail_cancel_fetches", "rmail_stop_worker", "rmail_ui_open_benchmark", "rmail_ui_select_row", "rmail_ui_viewport_height", "rmail_ui_key_kind", "rmail_ui_event", "rmail_ui_present", "rmail_ui_scroll", "rmail_system_dark", "rmail_uuid", "rmail_received_file", "rmail_pick_attachments", "rmail_open_user_link", "rmail_tomorrow_morning", "rmail_read_private", "rmail_write_private", "rmail_sha256"]
+        macos: Link {
+            c_sources: ["platform.m", "fetch.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "WebKit", "QuartzCore", "UserNotifications", "QuickLookUI"]
+        }
+    }
+}

@@ -1,0 +1,221 @@
+namespace rune_mail.html
+
+pub enum Body {
+    Pending
+    Failed { reason: str }
+    Ready { text: Option<str>, html: Option<str> }
+}
+
+pub struct MessageInput {
+    pub id: str = ""
+    pub from: str = ""
+    pub to: str = ""
+    pub cc: str = ""
+    pub date: str = ""
+    pub snippet: str = ""
+    pub unread: bool = false
+    pub expanded: Option<bool> = .None
+    pub body: Body = .Pending
+    pub attachment_names: Vec<str> = []
+    pub cids: Vec<Cid> = []
+}
+
+pub struct MessageAnchor {
+    pub message_id: str
+    pub element_id: str
+}
+
+pub struct ThreadDoc {
+    pub html: str
+    pub links: Vec<Link>
+    pub messages: Vec<MessageAnchor>
+}
+
+priv const PAGE_STYLE: str = """
+:root{color-scheme:light;--bg:#f0f1f4;--card:#fff;--fg:#1b1b1f;--muted:#6b6b76;--line:#dcdce2;--accent:#2a5bd7}
+:root[data-theme=dark]{color-scheme:dark;--bg:#121314;--card:#202026;--fg:#e8e8ee;--muted:#9a9aa6;--line:#35353d;--accent:#7aa2ff}
+body{margin:0;padding:12px 16px 48px;background:var(--bg);color:var(--fg);font:14px/1.4 -apple-system,Helvetica,sans-serif}
+.rm-subject{font-size:20px;font-weight:600;margin:8px 0 14px}
+.rm-msg{background:var(--card);border:1px solid var(--line);border-radius:8px;margin:0 0 10px;overflow:hidden}
+.rm-msg>summary{display:flex;gap:12px;align-items:baseline;padding:8px 12px;cursor:default;list-style:none}
+.rm-msg>summary::-webkit-details-marker{display:none}
+.rm-msg[open]>summary{border-bottom:1px solid var(--line)}
+.rm-from{font-weight:500;white-space:nowrap}.rm-unread .rm-from{font-weight:700}
+.rm-snippet{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+.rm-msg[open] .rm-snippet{visibility:hidden}
+.rm-date{color:var(--muted);white-space:nowrap;font-size:12px}
+.rm-head{padding:8px 12px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line)}
+.rm-row{display:flex;gap:8px}.rm-label{width:72px;flex:none}.rm-name{color:var(--fg)}.rm-att{border:1px solid var(--line);border-radius:4px;padding:0 4px}
+.rm-warn{color:#b45309;font-weight:600}
+.rm-clip{display:block;position:relative;contain:layout paint;overflow:clip}
+.rm-body{display:block}
+"""
+
+priv const SHADOW_STYLE: str = """
+:host{all:initial;display:block;overflow-x:auto;contain:content}
+:where(.rm-email){display:block;box-sizing:border-box;font:14px -apple-system,Helvetica,sans-serif;line-height:normal;background:#fff;color:#1b1b1f;color-scheme:light;overflow-wrap:break-word}
+:where(.rm-email.rm-adaptive){background:Canvas;color:CanvasText;color-scheme:light dark}
+:where(.rm-email.rm-plain){padding:12px 16px}
+:where(.rm-email.rm-html){padding:12px 0}
+:where(.rm-email img){max-width:100%;height:auto}
+.rm-text{white-space:pre-wrap;font:13px/1.5 ui-monospace,Menlo,monospace}
+.rm-quote{margin:6px 0;border-left:3px solid #8884;padding-left:8px}
+.rm-quote>summary{cursor:default;opacity:.7;font:12px -apple-system,Helvetica,sans-serif}
+.rm-pending{opacity:.7}
+.rm-status{font-style:italic}
+.rm-notice{font:12px -apple-system,Helvetica,sans-serif;padding:6px 8px;margin-bottom:8px;background:#8882;border-radius:4px}
+"""
+
+priv struct DisplayAddress { priv name: str, priv address: str }
+
+priv fn split_address(text: str) -> DisplayAddress {
+    let at = text.rfind("<") ?? text.len()
+    if at < text.len() && text.ends_with(">") {
+        let raw = text[0..at].trim()
+        let name = if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+            raw[1..raw.len() - 1].clone()
+        } else { raw.clone() }
+        DisplayAddress { name: move name, address: text[at + 1..text.len() - 1].trim() }
+    } else { DisplayAddress { name: "", address: text.trim() } }
+}
+
+priv fn display_addresses(header: str) -> Vec<DisplayAddress> {
+    let addresses: Vec<DisplayAddress> = []
+    let quoted = false
+    let escaped = false
+    let angle = false
+    let start: u64 = 0
+    for index in 0..header.len() {
+        let byte = header.byte(index)
+        if escaped { escaped = false }
+        else if byte == 92 && quoted { escaped = true }
+        else if byte == 34 { quoted = !quoted }
+        else if !quoted {
+            if byte == 60 { angle = true }
+            else if byte == 62 { angle = false }
+            else if byte == 44 && !angle {
+                if !header[start..index].trim().is_empty() { addresses.push(split_address(header[start..index])) }
+                start = index + 1
+            }
+        }
+    }
+    if !header[start..header.len()].trim().is_empty() { addresses.push(split_address(header[start..header.len()])) }
+    addresses
+}
+
+priv fn differing_name(address: DisplayAddress) -> bool {
+    let shown = host_text(address.name)
+    if shown.is_empty() { return address.name.contains("@") }
+    let actual = mail_host(address.address)
+    !similar_host(shown, actual)
+}
+
+priv fn address_list(addresses: [DisplayAddress]) -> str {
+    let parts: Vec<str> = []
+    for address in addresses {
+        let value = escape(strip_format(address.address))
+        if address.name.is_empty() {
+            parts.push("<span class=\"rm-addr\">$value</span>")
+        } else {
+            let name = escape(strip_format(address.name))
+            let warning = if differing_name(address) {
+                " <span class=\"rm-warn\" title=\"The name shows an address that is not the real one\">⚠ name shows another address</span>"
+            } else { "" }
+            parts.push("<span class=\"rm-name\">$name</span> <span class=\"rm-addr\">&lt;$value&gt;</span>$warning")
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn row(label: str, content: str) -> str {
+    "<div class=\"rm-row\"><span class=\"rm-label\">$label</span><span>$content</span></div>"
+}
+
+priv fn pending(snippet: str, note: str) -> str {
+    "<div class=\"rm-text rm-pending\"><div>${escape(snippet)}</div><div class=\"rm-status\">${escape(note)}</div></div>"
+}
+
+priv fn empty_message(names: [str]) -> str {
+    let output = "<div class=\"rm-text rm-pending\"><div class=\"rm-status\">No text content</div>"
+    for name in names { output.push("<div>${escape(strip_format(name))}</div>") }
+    output.push("</div>")
+    output
+}
+
+priv fn render_body(message: MessageInput, mut context: RenderContext) -> (str, str) needs { Parser } {
+    let plain_class = "rm-plain rm-adaptive"
+    match message.body {
+        .Pending => (pending(message.snippet, "Loading message…"), plain_class.clone())
+        .Failed { reason } => (pending(message.snippet, "Could not load message: $reason"), plain_class.clone())
+        .Ready { text, html } => {
+            if html is .Some(markup) {
+                let cleaned = clean(markup, mut context, message.cids, [])
+                if !context.complex && (!cleaned.is_empty() || text.is_none()) {
+                    return (move cleaned, if context.adaptive { "rm-html rm-adaptive" } else { "rm-html" })
+                }
+                context.links.clear()
+                context.root.clear()
+                context.root_class.clear()
+                let fallback = if text is .Some(content) { plain(content, mut context) } else { "" }
+                let notice = "<div class=\"rm-notice\">Simplified: this message's formatting is too complex</div>"
+                return ("$notice$fallback", plain_class.clone())
+            }
+            if text is .Some(content) { (plain(content, mut context), plain_class.clone()) }
+            else { (empty_message(message.attachment_names), plain_class.clone()) }
+        }
+    }
+}
+
+priv fn render_message(message: MessageInput, id: str, expanded: bool, mut context: RenderContext) -> str needs { Parser } {
+    let (body, body_class) = render_body(message, mut context)
+    let from = display_addresses(message.from)
+    let who = ""
+    let warn = ""
+    if from.get_view(0) is .Some(sender) {
+        who = escape(strip_format(if sender.name.is_empty() { sender.address.clone() } else { sender.name.clone() }))
+        if differing_name(sender) { warn = "<span class=\"rm-warn\" title=\"The name shows an address that is not the real one\"> ⚠</span>" }
+    }
+    let head = row("From", address_list(from))
+    if !message.to.trim().is_empty() { head.push(row("To", address_list(display_addresses(message.to)))) }
+    if !message.cc.trim().is_empty() { head.push(row("Cc", address_list(display_addresses(message.cc)))) }
+    let date = escape(message.date)
+    head.push(row("Date", date))
+    if !message.attachment_names.is_empty() {
+        let names: Vec<str> = []
+        for name in message.attachment_names { names.push("<span class=\"rm-att\">${escape(strip_format(name))}</span>") }
+        head.push(row("Attachments", std.text.join(names, " ")))
+    }
+    let classes = if message.unread { "rm-msg rm-unread" } else { "rm-msg" }
+    let open = if expanded { " open" } else { "" }
+    let snippet = escape(message.snippet)
+    let extra_class = if context.root_class.is_empty() { "" } else { " ${escape(context.root_class)}" }
+    "<details class=\"$classes\" id=\"$id\"$open><summary><span class=\"rm-from\">$who$warn</span> <span class=\"rm-snippet\">$snippet</span><span class=\"rm-date\">$date</span></summary> <div class=\"rm-head\">$head</div> <div class=\"rm-clip\"><div class=\"rm-body\"><template shadowrootmode=\"open\"><style>$SHADOW_STYLE</style><div class=\"rm-email $body_class$extra_class\"${context.root}>$body</div></template></div></div></details>"
+}
+
+@derive(Copy)
+pub struct RenderOptions {
+    pub dark: bool = false
+    pub remote_images: bool = false
+}
+
+pub fn ThreadDoc.build(subject: str, messages: [MessageInput], options: RenderOptions) -> ThreadDoc needs { Parser } {
+    let dark = options.dark
+    let remote_images = options.remote_images
+    let theme = if dark { "dark" } else { "light" }
+    let csp = if remote_images { IMAGE_CSP.clone() } else { CSP.clone() }
+    let title = escape(subject)
+    let html = "<!DOCTYPE html><html lang=\"en\" data-theme=\"$theme\"><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"$csp\"><meta name=\"viewport\" content=\"width=device-width\"><title>$title</title><style>$PAGE_STYLE</style></head><body><h1 class=\"rm-subject\">$title</h1>"
+    let links: Vec<Link> = []
+    let anchors: Vec<MessageAnchor> = []
+    for index in 0..messages.len {
+        let message = messages[index]
+        let id = "rm-msg-$index"
+        let context = RenderContext { remote_images, start: links.len() }
+        let expanded = message.expanded ?? (message.unread || index + 1 == messages.len)
+        html.push(render_message(message, id, expanded, mut context))
+        for link in context.links { links.push(link.clone()) }
+        anchors.push(MessageAnchor { message_id: message.id.clone(), element_id: move id })
+    }
+    html.push("</body></html>")
+    ThreadDoc { html: move html, links: move links, messages: move anchors }
+}

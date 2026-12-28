@@ -1,0 +1,198 @@
+namespace rune_mail.keymap
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Action {
+    MoveDown
+    MoveUp
+    Top
+    Bottom
+    HalfPageDown
+    HalfPageUp
+    PageDown
+    PageUp
+    OpenThread
+    BackToList
+    ScrollDown
+    ScrollUp
+    NextThread
+    PrevThread
+    NextMessage
+    PrevMessage
+    ToggleMessage
+    ExpandAll
+    CollapseAll
+    Archive
+    Trash
+    Spam
+    Star
+    ToggleRead
+    MarkRead
+    MarkUnread
+    Label
+    Move
+    MarkThread
+    VisualSelect
+    Undo
+    Redo
+    Compose
+    Reply
+    ReplyAll
+    Forward
+    Send
+    SaveDraft
+    Discard
+    CloseComposer
+    Search
+    SaveSearch
+    SavedSearches
+    CommandLine
+    Palette
+    Snooze
+    GoSnoozed
+    GoInbox
+    GoStarred
+    GoSent
+    GoDrafts
+    GoAllMail
+    GoLabel
+    AttachFiles
+    Attachments
+    LinkHints
+    LoadImages
+    CopyText
+    OpenInBrowser
+    Help
+    ExitMode
+    BodyLeft
+    BodyDown
+    BodyUp
+    BodyRight
+    BodyLineStart
+    BodyLineEnd
+    BodyFirstNonblank
+    BodyNextWord
+    BodyPreviousWord
+    BodyWordEnd
+    BodyFirstLine
+    BodyLastLine
+    BodyAppend
+    BodyInsertStart
+    BodyAppendEnd
+    EnterInsert
+    Confirm
+}
+
+pub fn Action.name(action: Action) -> str {
+    match action {
+        .MoveDown => "move_down"
+        .MoveUp => "move_up"
+        .Top => "top"
+        .Bottom => "bottom"
+        .HalfPageDown => "half_page_down"
+        .HalfPageUp => "half_page_up"
+        .PageDown => "page_down"
+        .PageUp => "page_up"
+        .OpenThread => "open_thread"
+        .BackToList => "back_to_list"
+        .ScrollDown => "scroll_down"
+        .ScrollUp => "scroll_up"
+        .NextThread => "next_thread"
+        .PrevThread => "prev_thread"
+        .NextMessage => "next_message"
+        .PrevMessage => "prev_message"
+        .ToggleMessage => "toggle_message"
+        .ExpandAll => "expand_all"
+        .CollapseAll => "collapse_all"
+        .Archive => "archive"
+        .Trash => "trash"
+        .Spam => "spam"
+        .Star => "star"
+        .ToggleRead => "toggle_read"
+        .MarkRead => "mark_read"
+        .MarkUnread => "mark_unread"
+        .Label => "label"
+        .Move => "move"
+        .MarkThread => "mark_thread"
+        .VisualSelect => "visual_select"
+        .Undo => "undo"
+        .Redo => "redo"
+        .Compose => "compose"
+        .Reply => "reply"
+        .ReplyAll => "reply_all"
+        .Forward => "forward"
+        .Send => "send"
+        .SaveDraft => "save_draft"
+        .Discard => "discard"
+        .CloseComposer => "close_composer"
+        .Search => "search"
+        .SaveSearch => "save_search"
+        .SavedSearches => "saved_searches"
+        .CommandLine => "command_line"
+        .Palette => "palette"
+        .Snooze => "snooze"
+        .GoSnoozed => "go_snoozed"
+        .GoInbox => "go_inbox"
+        .GoStarred => "go_starred"
+        .GoSent => "go_sent"
+        .GoDrafts => "go_drafts"
+        .GoAllMail => "go_all_mail"
+        .GoLabel => "go_label"
+        .AttachFiles => "attach_files"
+        .Attachments => "attachments"
+        .LinkHints => "link_hints"
+        .LoadImages => "load_images"
+        .CopyText => "copy_text"
+        .OpenInBrowser => "open_in_browser"
+        .Help => "help"
+        .ExitMode => "exit_mode"
+        .BodyLeft => "body_left"
+        .BodyDown => "body_down"
+        .BodyUp => "body_up"
+        .BodyRight => "body_right"
+        .BodyLineStart => "body_line_start"
+        .BodyLineEnd => "body_line_end"
+        .BodyFirstNonblank => "body_first_nonblank"
+        .BodyNextWord => "body_next_word"
+        .BodyPreviousWord => "body_previous_word"
+        .BodyWordEnd => "body_word_end"
+        .BodyFirstLine => "body_first_line"
+        .BodyLastLine => "body_last_line"
+        .BodyAppend => "body_append"
+        .BodyInsertStart => "body_insert_start"
+        .BodyAppendEnd => "body_append_end"
+        .EnterInsert => "enter_insert"
+        .Confirm => "confirm"
+    }
+}
+
+pub fn Action.from_name(name: str) -> Option<Action> {
+    for action in Action.all() {
+        if action.name() == name { return .Some(action) }
+    }
+    .None
+}
+
+pub fn Action.all() -> Vec<Action> {
+    [
+        .MoveDown, .MoveUp, .Top, .Bottom,
+        .HalfPageDown, .HalfPageUp, .PageDown, .PageUp,
+        .OpenThread, .BackToList, .ScrollDown, .ScrollUp,
+        .NextThread, .PrevThread, .NextMessage, .PrevMessage,
+        .ToggleMessage, .ExpandAll, .CollapseAll, .Archive,
+        .Trash, .Spam, .Star, .ToggleRead,
+        .MarkRead, .MarkUnread, .Label, .Move,
+        .MarkThread, .VisualSelect, .Undo, .Redo,
+        .Compose, .Reply, .ReplyAll, .Forward,
+        .Send, .SaveDraft, .Discard, .CloseComposer,
+        .Search, .SaveSearch, .SavedSearches, .CommandLine,
+        .Palette, .Snooze, .GoSnoozed, .GoInbox,
+        .GoStarred, .GoSent, .GoDrafts, .GoAllMail,
+        .GoLabel, .AttachFiles, .Attachments, .LinkHints,
+        .LoadImages, .CopyText, .OpenInBrowser, .Help,
+        .ExitMode, .BodyLeft, .BodyDown, .BodyUp,
+        .BodyRight, .BodyLineStart, .BodyLineEnd, .BodyFirstNonblank,
+        .BodyNextWord, .BodyPreviousWord, .BodyWordEnd, .BodyFirstLine,
+        .BodyLastLine, .BodyAppend, .BodyInsertStart, .BodyAppendEnd,
+        .EnterInsert, .Confirm,
+    ]
+}

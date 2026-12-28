@@ -1,0 +1,93 @@
+namespace rune_mail.html
+
+priv fn ready(markup: str) -> Body {
+    .Ready { text: .None, html: .Some(markup.clone()) }
+}
+
+test "thread cards isolate styles and number links across messages" {
+    provide { Parser } {
+        let doc = ThreadDoc.build("A <subject>", [
+            MessageInput { id: "first", from: "\"Example, Sender\" <a@example.test>", body: ready("<style>* { color: red }</style><p>Hello &amp; <a href='https://example.test/x'>there</a></p>") },
+            MessageInput { id: "second", unread: true, body: .Ready { text: .Some("Go to www.example.test/path.\n> Quoted"), html: .None } },
+            MessageInput { id: "last", snippet: "<untrusted>" },
+        ], RenderOptions { dark: true })
+        assert doc.html.contains("A &lt;subject&gt;")
+        assert doc.html.contains("id=\"rm-msg-0\"><summary>")
+        assert doc.html.contains("id=\"rm-msg-1\" open")
+        assert doc.html.contains("id=\"rm-msg-2\" open")
+        assert doc.html.contains("Example, Sender")
+        assert doc.html.contains("Hello &amp; ")
+        assert doc.html.contains("<style>*{color:red;}</style>")
+        assert doc.html.contains("shadowrootmode=\"open\"")
+        assert doc.html.contains("Show quoted text (1 lines)")
+        assert doc.html.contains("&lt;untrusted&gt;")
+        assert doc.messages[1].message_id == "second"
+        assert doc.links.len() == 2
+        assert doc.links[0].token == "rm-link:0"
+        assert doc.links[1].url == "https://www.example.test/path"
+    }
+}
+
+test "the original hostile reader fixture cannot emit active markup" {
+    provide { Parser, std.sys.Host } {
+        let path = "crates/spike-html/fixtures/10-hostile.html"
+        let cwd_fixture = if std.sys.Fs.exists(path)? { path.clone() }
+            else if std.sys.Fs.exists("../$path")? { "../$path" } else { "../../$path" }
+        let source = std.sys.Fs.read_text(cwd_fixture)?
+        let doc = ThreadDoc.build("Hostile fixture", [MessageInput { body: ready(source) }], RenderOptions {})
+        for forbidden in ["<script", "<iframe", "<object", "<svg", "javascript:", " onload=", " onerror=", "url(", "@import", "@font-face", "src=\"http", "srcset=", "<form", "<base"] {
+            assert !std.text.lower(doc.html).contains(forbidden)
+        }
+        assert doc.html.contains("default-src 'none'")
+        assert doc.html.contains("rm-email rm-html")
+    }
+}
+
+test "copy markup restores only approved link tokens and excludes styling" {
+    provide { Parser } {
+        let link = Link { url: "https://example.test/?x=1&y=2", host: "example.test", token: "rm-link:0" }
+        let clean = sanitize_copy("<p style='color:red'><a href='rm-link:0'>ok</a><a href='rm-link:00'>zero</a><a href='https://raw.test/'>raw</a><img src='http://pixel.test/'><style>p{color:red}</style></p>", [link])
+        assert clean.contains("href=\"https://example.test/?x=1&amp;y=2\"")
+        for forbidden in ["href=\"rm-link:", "raw.test", "<img", "<style", " style="] {
+            assert !clean.contains(forbidden)
+        }
+    }
+}
+
+test "CID images resolve only in their message and external sources stay inert" {
+    provide { Parser } {
+        let source = "<img src='cid:logo%40example.test'><img src='https://images.example.test/pixel'><img src='https://user@images.example.test/private'>"
+        let messages: Vec<MessageInput> = [
+            MessageInput { body: ready(source), cids: [Cid { id: "<LOGO@example.test>", bytes: [137, 80, 78, 71, 13, 10, 26, 10] }] },
+            MessageInput { body: ready(source) },
+        ]
+        let offline = ThreadDoc.build("Images", messages, RenderOptions {})
+        assert offline.html.split("data:image/png;base64,").len() == 2
+        assert !offline.html.contains("images.example.test")
+        let online = ThreadDoc.build("Images", messages, RenderOptions { remote_images: true })
+        assert online.html.contains("src=\"rm-image:https://images.example.test/pixel\"")
+        assert !online.html.contains("user@images.example.test")
+        assert !online.html.contains("src=\"https:")
+    }
+}
+
+test "non-image CID and misleading inline image content are omitted" {
+    provide { Parser } {
+        let source = "<img src='cid:pixel'><img src='data:image/png;base64,PHN2Zz4='><img src='data:image/svg+xml;base64,PHN2Zz4='><img src='data:image/png;base64,iVBORw0KGgo='>"
+        let doc = ThreadDoc.build("Images", [MessageInput {
+            body: ready(source), cids: [Cid { id: "pixel", bytes: [60, 115, 118, 103, 62] }],
+        }], RenderOptions {})
+        assert !doc.html.contains("PHN2Zz4=")
+        assert doc.html.contains("src=\"data:image/png;base64,iVBORw0KGgo=\"")
+    }
+}
+
+test "reader links flag credentials and misleading visible domains" {
+    provide { Parser } {
+        let doc = ThreadDoc.build("Links", [MessageInput { body: ready("<a href='https://good.test@danger.test'>follow</a><a href='https://danger.test'>https://good.test/click</a><a href='https://www.good.test'>good.test</a>") }], RenderOptions {})
+        assert doc.links.len() == 3
+        assert doc.links[0].suspicious == .Some("URL contains credentials")
+        assert doc.links[1].suspicious == .Some("Visible link names another domain (good.test)")
+        assert doc.links[2].suspicious.is_none()
+    }
+}

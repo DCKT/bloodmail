@@ -1,0 +1,227 @@
+namespace rune_mail.compose
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Field {
+    To
+    Cc
+    Bcc
+    Subject
+    Body
+}
+
+pub fn Field.is_address(field: Field) -> bool {
+    field == .To || field == .Cc || field == .Bcc
+}
+
+pub fn Field.label(field: Field) -> str {
+    match field {
+        .To => "To"
+        .Cc => "Cc"
+        .Bcc => "Bcc"
+        .Subject => "Subject"
+        .Body => "Body"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    pub anchor: u64 = 0
+    pub head: u64 = 0
+}
+
+pub fn Selection.start(selection: Selection) -> u64 {
+    std.num.min(selection.anchor, selection.head)
+}
+
+pub fn Selection.end(selection: Selection) -> u64 {
+    std.num.max(selection.anchor, selection.head)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    New
+    Reply
+    ReplyAll
+    Forward
+}
+
+pub struct Draft {
+    pub to: str = ""
+    pub cc: str = ""
+    pub bcc: str = ""
+    pub subject: str = ""
+    pub body: str = ""
+    pub kind: Kind = .New
+    pub source_thread: str = ""
+    pub source_message: str = ""
+    pub thread_id: Option<str> = .None
+    pub in_reply_to: str = ""
+    pub references: Vec<str> = []
+    pub formatting: Vec<FormatRange> = []
+    pub attachments: Vec<Attachment> = []
+}
+
+pub struct Composer {
+    priv draft: Draft
+    priv selected: Field
+    priv caret: Selection
+    priv desired_column: Option<u64>
+    priv typing: Vec<TextStyle>
+    priv undo: Vec<Edit>
+    priv redo: Vec<Edit>
+    pub dirty: bool
+}
+
+priv struct Edit {
+    priv field: Field
+    priv text: str
+    priv marks: Vec<FormatRange>
+    priv typing: Vec<TextStyle>
+    priv selection: Selection
+}
+
+pub fn Composer.new() -> Composer {
+    Composer.open(Draft {}, .To)
+}
+
+pub fn Composer.open(move draft: Draft, first: Field) -> Composer {
+    Composer {
+        draft: move draft,
+        selected: first,
+        caret: Selection {},
+        desired_column: .None,
+        typing: [],
+        undo: [],
+        redo: [],
+        dirty: false,
+    }
+}
+
+pub fn Composer.snapshot(editor: Composer) -> Draft {
+    editor.draft.clone()
+}
+
+pub fn Composer.value(editor: Composer, field: Field) -> str {
+    match field {
+        .To => editor.draft.to.clone()
+        .Cc => editor.draft.cc.clone()
+        .Bcc => editor.draft.bcc.clone()
+        .Subject => editor.draft.subject.clone()
+        .Body => editor.draft.body.clone()
+    }
+}
+
+pub fn Composer.focus(mut editor: Composer, field: Field) {
+    if editor.selected != field {
+        editor.selected = field
+        editor.desired_column = .None
+    }
+}
+
+pub fn Composer.field(editor: Composer) -> Field { editor.selected }
+
+pub fn Composer.next_field(mut editor: Composer, reverse: bool) -> Field {
+    let next = match editor.selected {
+        .To => if reverse { Field.Body } else { Field.Cc }
+        .Cc => if reverse { Field.To } else { Field.Bcc }
+        .Bcc => if reverse { Field.Cc } else { Field.Subject }
+        .Subject => if reverse { Field.Bcc } else { Field.Body }
+        .Body => if reverse { Field.Subject } else { Field.To }
+    }
+    editor.focus(next)
+    next
+}
+
+pub fn Composer.selection(editor: Composer) -> Selection { editor.caret }
+
+pub fn Composer.select(mut editor: Composer, selection: Selection) {
+    let body = editor.draft.body
+    let anchor = body.floor_char_boundary(std.num.min(selection.anchor, body.len()))
+    let head = body.floor_char_boundary(std.num.min(selection.head, body.len()))
+    editor.caret = Selection { anchor, head }
+    editor.desired_column = .None
+}
+
+priv fn capture(editor: Composer, field: Field) -> Edit {
+    Edit {
+        field,
+        text: editor.value(field),
+        marks: if field == .Body { editor.draft.formatting.clone() } else { [] },
+        typing: if field == .Body { editor.typing.clone() } else { [] },
+        selection: editor.caret,
+    }
+}
+
+priv fn checkpoint(mut editor: Composer, field: Field) {
+    let snapshot = capture(editor, field)
+    if editor.undo.len() == 100 { let _ = editor.undo.remove(0) ?? capture(editor, field) }
+    editor.undo.push(move snapshot)
+    editor.redo.clear()
+}
+
+priv fn set_value(mut editor: Composer, field: Field, move text: str) {
+    match field {
+        .To => editor.draft.to = move text
+        .Cc => editor.draft.cc = move text
+        .Bcc => editor.draft.bcc = move text
+        .Subject => editor.draft.subject = move text
+        .Body => editor.draft.body = move text
+    }
+    editor.dirty = true
+}
+
+pub fn Composer.edit(mut editor: Composer, field: Field, value: str) {
+    if value == editor.value(field) { return }
+    editor.focus(field)
+    checkpoint(mut editor, field)
+    if field == .Body {
+        let span = changed_span(editor.draft.body, value)
+        let offset = update_formatting(mut editor, span, value.len())
+        editor.caret = Selection { anchor: offset, head: offset }
+        editor.desired_column = .None
+    }
+    set_value(mut editor, field, value.clone())
+}
+
+priv fn restore(mut editor: Composer, move edit: Edit) {
+    editor.focus(edit.field)
+    if edit.field == .Body {
+        editor.draft.formatting = move edit.marks
+        editor.caret = edit.selection
+        editor.typing = move edit.typing
+        editor.desired_column = .None
+    }
+    set_value(mut editor, edit.field, move edit.text)
+}
+
+pub fn Composer.undo(mut editor: Composer) -> bool {
+    let previous = editor.undo.pop() catch { NotFound { .. } => return false }
+    let next = capture(editor, previous.field)
+    editor.redo.push(move next)
+    restore(mut editor, move previous)
+    true
+}
+
+pub fn Composer.redo(mut editor: Composer) -> bool {
+    let next = editor.redo.pop() catch { NotFound { .. } => return false }
+    let previous = capture(editor, next.field)
+    editor.undo.push(move previous)
+    restore(mut editor, move next)
+    true
+}
+
+pub fn Composer.mark_saved(mut editor: Composer) { editor.dirty = false }
+
+pub fn Composer.insert_signature(mut editor: Composer, signature: str) {
+    if signature.trim().is_empty() { return }
+    let body = editor.draft.body
+    let signature_text = "\n\n-- \n$signature"
+    let offset = if editor.draft.kind == .New { body.len() } else { 0 }
+    let value = if editor.draft.kind == .New { "$body$signature_text" } else { "$signature_text$body" }
+    let focus = editor.field()
+    let typing = std.mem.take(mut editor.typing)
+    editor.edit(.Body, value)
+    editor.typing = move typing
+    editor.focus(focus)
+    editor.select(Selection { anchor: offset, head: offset })
+}

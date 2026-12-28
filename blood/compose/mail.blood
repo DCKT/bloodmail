@@ -1,0 +1,116 @@
+namespace rune_mail.compose
+
+
+pub fn Draft.from_mail(draft: mail.Draft) -> Draft fails { ComposeError } {
+    let kind: Kind = .New
+    let source_thread = ""
+    let source_message = ""
+    match draft.kind {
+        .New => ()
+        .Reply { thread, message } => {
+            kind = .Reply
+            source_thread = thread.clone()
+            source_message = message.clone()
+        }
+        .ReplyAll { thread, message } => {
+            kind = .ReplyAll
+            source_thread = thread.clone()
+            source_message = message.clone()
+        }
+        .Forward { thread, message } => {
+            kind = .Forward
+            source_thread = thread.clone()
+            source_message = message.clone()
+        }
+    }
+    let formatting: Vec<FormatRange> = []
+    for range in draft.formatting {
+        let style: TextStyle = match range.style {
+            .Bold => .Bold
+            .Italic => .Italic
+            .Underline => .Underline
+        }
+        let mark = FormatRange { start: range.start, end: range.end, style }
+        if mark.valid_for(draft.body) { formatting.push(mark) }
+    }
+    let attachments: Vec<Attachment> = []
+    if draft.attachments.len() > MAX_FILES {
+        fail ComposeError { message: "Too many attachments (limit 100)" }
+    }
+    let remaining = MAX_BYTES
+    for file in draft.attachments {
+        if file.bytes.len() > std.enc.base64_encoded_len(remaining, .Standard) {
+            fail ComposeError { message: "Attachments exceed 20 MiB combined" }
+        }
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(file.bytes), .Standard) catch {
+            std.Malformed { .. } => fail ComposeError { message: "Invalid stored attachment" }
+        }
+        if bytes.len() > remaining {
+            fail ComposeError { message: "Attachments exceed 20 MiB combined" }
+        }
+        remaining -= bytes.len()
+        attachments.push(Attachment { filename: attachment_name(file.name)?, content_type: "application/octet-stream", bytes: move bytes })
+    }
+    Draft {
+        to: display_mailboxes(draft.to),
+        cc: display_mailboxes(draft.cc),
+        bcc: display_mailboxes(draft.bcc),
+        subject: draft.subject.clone(),
+        body: draft.body.clone(),
+        kind,
+        source_thread: move source_thread,
+        source_message: move source_message,
+        thread_id: draft.thread_id.clone(),
+        in_reply_to: (draft.in_reply_to ?? "").clone(),
+        references: draft.references.clone(),
+        formatting: union_marks(formatting),
+        attachments: move attachments,
+    }
+}
+
+priv fn display_mailboxes(boxes: [mail.Mailbox]) -> str {
+    let addresses: Vec<Address> = []
+    for mailbox in boxes {
+        addresses.push(Address { name: mailbox.name.clone(), address: mailbox.address.clone() })
+    }
+    display_recipients(addresses)
+}
+
+priv fn mailboxes(value: str) -> Vec<mail.Mailbox> {
+    let boxes: Vec<mail.Mailbox> = []
+    for recipient in parse_recipients(value) {
+        boxes.push(mail.Mailbox { name: recipient.name.clone(), address: recipient.address.clone() })
+    }
+    boxes
+}
+
+pub fn Draft.to_mail(draft: Draft, id: str, updated_at: i64) -> mail.Draft {
+    let kind: mail.DraftKind = match draft.kind {
+        .New => .New
+        .Reply => .Reply { thread: draft.source_thread.clone(), message: draft.source_message.clone() }
+        .ReplyAll => .ReplyAll { thread: draft.source_thread.clone(), message: draft.source_message.clone() }
+        .Forward => .Forward { thread: draft.source_thread.clone(), message: draft.source_message.clone() }
+    }
+    let formatting: Vec<mail.FormatRange> = []
+    for mark in draft.formatting {
+        let style: mail.TextStyle = match mark.style {
+            .Bold => .Bold
+            .Italic => .Italic
+            .Underline => .Underline
+        }
+        formatting.push(mail.FormatRange { start: mark.start, end: mark.end, style })
+    }
+    let attachments: Vec<mail.Attachment> = []
+    for file in draft.attachments {
+        attachments.push(mail.Attachment { name: file.filename.clone(), bytes: std.enc.base64_str(file.bytes, .Standard) })
+    }
+    mail.Draft {
+        id: id.clone(), kind, updated_at,
+        to: mailboxes(draft.to), cc: mailboxes(draft.cc), bcc: mailboxes(draft.bcc),
+        subject: draft.subject.clone(), body: draft.body.clone(),
+        in_reply_to: if draft.in_reply_to.is_empty() { .None } else { .Some(draft.in_reply_to.clone()) },
+        references: draft.references.clone(),
+        thread_id: draft.thread_id.clone(),
+        formatting: move formatting, attachments: move attachments,
+    }
+}

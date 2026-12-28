@@ -1,0 +1,382 @@
+namespace mail
+
+priv struct DraftWork {
+    draft: Draft
+    remote: Option<str>
+    deleting: bool
+    send: Option<(str, i64)>
+    revision: i64
+    attempts: i64
+}
+
+@derive(std.Json)
+priv struct DeliveryMessage {
+    raw: str
+    @std.Json(omit_empty) threadId: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct DraftRequest {
+    @std.Json(omit_empty) id: Option<str> = .None
+    message: DeliveryMessage
+}
+
+@derive(std.Json)
+priv struct DraftResponse {
+    id: str
+    message: GmailMessageRef
+}
+
+@derive(std.Json)
+priv struct SentCandidates { messages: Vec<GmailMessageRef> = [] }
+
+priv enum DraftOutcome {
+    Uploaded { remote: str, message: str }
+    Delivered
+    Deleted
+    Missing
+    Retry
+    Failed { reason: str }
+    Uncertain
+}
+
+priv fn claim_draft(db: Database, now: i64) -> Option<DraftWork> needs { Sqlite } fails { Error } {
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    let work: Option<DraftWork> = {
+        let stmt = prepare(db, "SELECT content, remote_id, state='delete', send_id, send_at, revision, attempts, id, state
+            FROM drafts WHERE due <= ? AND attempt IS NULL ORDER BY due, id LIMIT 1")?
+        defer finish(stmt)
+        check(Sqlite.bind_int(stmt, 1, now))?
+        if step(stmt)? {
+            let draft = decode_json<Draft>(text(stmt, 0)?)?
+            let row_id = text(stmt, 7)?
+            let remote = optional_text(stmt, 1)?
+            if row_id.trim().is_empty() || draft.id != row_id { fail Error.InvalidData }
+            if remote is .Some(value) && value.trim().is_empty() { fail Error.InvalidData }
+            let id = optional_text(stmt, 3)?
+            if (text(stmt, 8)? == "send") != id.is_some() { fail Error.InvalidData }
+            if id is .Some(number) {
+                let _ = send_hex(number)?
+                if Sqlite.column_type(stmt, 4) == 5 { fail Error.InvalidData }
+            }
+            let send: Option<(str, i64)> = if id is .Some(value) { .Some((value, Sqlite.column_int(stmt, 4))) } else { .None }
+            .Some(DraftWork {
+                draft
+                remote
+                deleting: Sqlite.column_int(stmt, 2) != 0
+                send,
+                revision: Sqlite.column_int(stmt, 5)
+                attempts: Sqlite.column_int(stmt, 6)
+            })
+        } else { .None }
+    }
+    if work is .Some(row) {
+        let attempt = if row.send.is_some() { "send" } else if row.remote.is_none() && !row.deleting { "create" } else { "" }
+        if !attempt.is_empty() {
+            run(db, "UPDATE drafts SET attempt = ? WHERE id = ?", [.Text(attempt.clone()), .Text(row.draft.id.clone())])?
+        }
+    }
+    execute(db, "COMMIT")?
+    work
+}
+
+priv fn settle_draft(db: Database, id: str, confirmed: bool) needs { Sqlite } fails { Error } {
+    if confirmed {
+        run(db, "DELETE FROM drafts WHERE id = ? AND attempt = 'send'", [.Text(id.clone())])?
+    } else {
+        run(db, "UPDATE drafts SET due = NULL, state = CASE WHEN state = 'delete' THEN 'failed' ELSE state END,
+            failure = CASE attempt WHEN 'send' THEN 'Delivery uncertain. Check Gmail Sent before resending.'
+            ELSE 'Draft creation uncertain. Check Gmail Drafts before creating another copy.' END
+            WHERE id = ? AND attempt IS NOT NULL", [.Text(id.clone())])?
+    }
+}
+
+priv fn finish_draft(db: Database, work: DraftWork, result: DraftOutcome, now: i64) needs { Sqlite } fails { Error } {
+    let id = work.draft.id
+    let rev = work.revision
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    match result {
+        .Uploaded { remote, message } => {
+            run(db, "UPDATE drafts SET remote_id = ?1, remote_message = ?2, attempt = NULL,
+                state = CASE WHEN revision = ?3 THEN 'clean' ELSE state END,
+                due = CASE WHEN revision = ?3 THEN NULL ELSE due END WHERE id = ?4",
+                [.Text(remote.clone()), .Text(message.clone()), .Int(rev), .Text(id.clone())])?
+        }
+        .Delivered => settle_draft(db, id, true)?
+        .Deleted => {
+            run(db, "DELETE FROM drafts WHERE id = ? AND revision = ?", [.Text(id.clone()), .Int(rev)])?
+            run(db, "UPDATE drafts SET remote_id = NULL, remote_message = NULL WHERE id = ?", [.Text(id.clone())])?
+        }
+        .Missing => {
+            run(db, "UPDATE drafts SET remote_id = NULL, remote_message = NULL, conflict = 1 WHERE id = ?", [.Text(id.clone())])?
+        }
+        .Retry => {
+            let delay = 1000i64 << std.num.clamp(work.attempts, 0, 7)
+            run(db, "UPDATE drafts SET attempt = NULL, due = CASE WHEN revision = ?3 THEN ?1 ELSE due END,
+                attempts = CASE WHEN revision = ?3 THEN attempts + 1 ELSE attempts END WHERE id = ?2",
+                [.Int(now + delay), .Text(id.clone()), .Int(rev)])?
+        }
+        .Failed { reason } => {
+            let state: str = if work.send.is_some() { "dirty" } else { "failed" }
+            let due: Param = if work.send.is_some() { .Int(now + 2000) } else { .Null }
+            run(db, "UPDATE drafts SET state = ?, send_id = NULL, send_at = NULL, due = ?,
+                attempts = 0, failure = ?, attempt = NULL WHERE id = ? AND revision = ?",
+                [.Text(state), due, .Text(reason.clone()), .Text(id.clone()), .Int(rev)])?
+            run(db, "UPDATE drafts SET attempt = NULL WHERE id = ? AND revision != ?", [.Text(id.clone()), .Int(rev)])?
+        }
+        .Uncertain => settle_draft(db, id, false)?
+    }
+    execute(db, "COMMIT")?
+}
+
+priv fn sent_match(token: str, id: str) -> bool needs { Network } fails { NetworkError } {
+    let hex = send_hex(id) ?? fail NetworkError.MalformedResponse
+    let expected = "<$hex@rune-mail.local>"
+    let candidates = gmail_get<SentCandidates>(token, "messages", [("q", "rfc822msgid:$expected"), ("labelIds", "SENT"), ("maxResults", "1")])?
+    for entry in candidates.messages {
+        if entry.id.is_empty() || entry.threadId.is_empty() { continue }
+        let confirmed = gmail_get<GmailMessage>(token, "messages/${url_component(entry.id)}",
+            [("format", "metadata"), ("metadataHeaders", "Message-ID")])?
+        if confirmed.id == entry.id && confirmed.threadId == entry.threadId && confirmed.labelIds.contains("SENT") &&
+            header(confirmed, "Message-ID").trim() == expected { return true }
+    }
+    false
+}
+
+priv fn recover_drafts(path: str, token: str) needs { Sqlite, Network, std.sys.Clock } fails { Error } {
+    let interrupted = {
+        let db = open(path)?
+        defer close(move db)
+        let stmt = prepare(db, "SELECT id, CASE WHEN attempt='send' THEN send_id END FROM drafts
+            WHERE attempt IS NOT NULL AND due IS NOT NULL")?
+        defer finish(stmt)
+        let rows = Vec.new<(str, Option<str>)>()
+        while step(stmt)? { rows.push((text(stmt, 0)?, optional_text(stmt, 1)?)) }
+        rows
+    }
+    for (id, send) in interrupted {
+        let confirmed = if send is .Some(number) { sent_match(token, number) ?? false } else { false }
+        let db = sync_writer(path)?
+        defer close(move db)
+        settle_draft(db, id, confirmed)?
+    }
+}
+
+priv fn request_failure(code: i32, uncertain: bool, attempts: i64) -> DraftOutcome {
+    if uncertain && (code == 0 || code == 408 || code >= 500) { return .Uncertain }
+    if code == 401 || ((code == 0 || code == 408 || code == 429 || code >= 500) && attempts < 4) { return .Retry }
+    .Failed { reason: if code == 0 { "Gmail request failed" } else { "Gmail request failed (HTTP $code)" } }
+}
+
+priv fn execute_draft(token: str, account_name: str, work: DraftWork) -> DraftOutcome needs { Network } {
+    if work.deleting {
+        let .Some(remote) = work.remote else { return .Deleted }
+        let response = gmail_request(token, "DELETE", "drafts/${url_component(remote)}", [], "") ??
+            return request_failure(0, false, work.attempts)
+        if response.status == 404 || (response.status >= 200 && response.status < 300) { return .Deleted }
+        return request_failure(response.status, false, work.attempts)
+    }
+    let sending = work.send.is_some()
+    let (id, at) = work.send.clone() ?? ("${std.num.max(work.draft.updated_at, 0)}", work.draft.updated_at)
+    if sending && work.draft.to.is_empty() && work.draft.cc.is_empty() && work.draft.bcc.is_empty() {
+        return .Failed { reason: "Missing recipient" }
+    }
+    let raw = render_mime(work.draft, Mailbox { address: account_name.clone() }, id, at) ??
+        return .Failed { reason: "Invalid draft content" }
+    let bytes: [u8] = raw
+    let message = DeliveryMessage { raw: std.enc.base64_str(bytes, .UrlNoPad), threadId: work.draft.thread_id.clone() }
+    let remote = work.remote
+    let uncertain = sending || remote.is_none()
+    let (verb, route, body) = if sending && remote.is_none() {
+        ("POST", "messages/send", std.json.encode(message))
+    } else if sending {
+        ("POST", "drafts/send", std.json.encode(DraftRequest { id: remote.clone(), message: message.clone() }))
+    } else {
+        let route = if remote is .Some(value) { "drafts/${url_component(value)}" } else { "drafts" }
+        (if remote.is_some() { "PUT" } else { "POST" }, route, std.json.encode(DraftRequest { message: message.clone() }))
+    }
+    let response = gmail_request(token, verb, route, [], body) ?? return request_failure(0, uncertain, work.attempts)
+    if response.status < 200 || response.status >= 300 {
+        if response.status == 404 && !sending && remote.is_some() { return .Missing }
+        return request_failure(response.status, uncertain, work.attempts)
+    }
+    if sending { return .Delivered }
+    let data = std.json.decode<DraftResponse>(response.body) ??
+        return if uncertain { .Uncertain } else { .Failed { reason: "Invalid Gmail draft response" } }
+    if data.id.trim().is_empty() || data.message.id.trim().is_empty() ||
+        (remote.is_some() && remote != .Some(data.id.clone())) {
+        return if uncertain { .Uncertain } else { .Failed { reason: "Unexpected Gmail draft identity" } }
+    }
+    .Uploaded { remote: data.id.clone(), message: data.message.id.clone() }
+}
+
+priv fn drain_drafts(path: str, token: str, account_name: str) needs { Sqlite, Network, std.sys.Clock } fails { Error } {
+    recover_drafts(path, token)?
+    for _i in 0..20 {
+        let work = {
+            let db = sync_writer(path)?
+            defer close(move db)
+            claim_draft(db, now_ms())?
+        }
+        let .Some(row) = work else { return }
+        let result = execute_draft(token, account_name, row)
+        let confirmed = if result is .Uncertain {
+            if row.send is .Some((id, _)) { sent_match(token, id) ?? false } else { false }
+        } else { false }
+        {
+            let db = sync_writer(path)?
+            defer close(move db)
+            finish_draft(db, row, if confirmed { .Delivered } else { result }, now_ms())?
+        }
+        std.time.sleep(std.time.nanos(if row.send.is_some() { 1000000000 } else { 150000000 }))
+    }
+}
+
+@derive(std.Json)
+priv struct DraftPage {
+    drafts: Vec<DraftResponse> = []
+    nextPageToken: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RawDraftMessage {
+    id: str
+    threadId: str
+    raw: str
+    internalDate: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RawDraft {
+    id: str
+    message: RawDraftMessage
+}
+
+priv struct StoredDraftVersion {
+    remote: str
+    message: Option<str>
+}
+
+priv fn list_remote_drafts(token: str) -> Vec<DraftResponse> needs { Network } fails { NetworkError } {
+    let output = Vec.new<DraftResponse>()
+    let ids = Set.new<str>()
+    let cursors = Set.new<str>()
+    let query: Vec<(str, str)> = []
+    loop {
+        let page = gmail_get<DraftPage>(token, "drafts", query)?
+        for row in page.drafts {
+            if row.id.trim().is_empty() || row.message.id.trim().is_empty() || row.message.threadId.trim().is_empty() ||
+                !ids.insert(row.id.clone()) { fail NetworkError.MalformedResponse }
+            output.push(row.clone())
+        }
+        let .Some(next) = page.nextPageToken else { return output }
+        if next.is_empty() || !cursors.insert(next.clone()) { fail NetworkError.MalformedResponse }
+        query = [("pageToken", next.clone())]
+    }
+}
+
+priv fn stored_draft_versions(db: Database) -> Vec<StoredDraftVersion> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT remote_id,
+        CASE WHEN state = 'clean' AND json_type(content,'$.attachments') IS NULL THEN '' ELSE remote_message END
+        FROM drafts WHERE remote_id IS NOT NULL")?
+    defer finish(stmt)
+    let versions = Vec.new<StoredDraftVersion>()
+    while step(stmt)? {
+        versions.push(StoredDraftVersion { remote: text(stmt, 0)?, message: optional_text(stmt, 1)? })
+    }
+    versions
+}
+
+priv fn import_remote_version(token: str, candidate: DraftResponse) -> Draft needs { Network, std.sys.Clock } fails { Error, NetworkError } {
+    let source = gmail_get<RawDraft>(token, "drafts/${url_component(candidate.id)}", [("format", "raw")])?
+    let message = source.message
+    if source.id != candidate.id || message.id != candidate.message.id || message.threadId != candidate.message.threadId ||
+        message.raw.is_empty() { fail NetworkError.MalformedResponse }
+    let bytes: [u8] = message.raw
+    let alphabet = if message.raw.ends_with("=") { std.enc.Base64.Url } else { std.enc.Base64.UrlNoPad }
+    let raw = std.enc.base64_decode_vec_with(bytes, alphabet, .Strict) ?? fail NetworkError.MalformedResponse
+    let date = std.num.parse_i64(message.internalDate ?? "") ?? now_ms()
+    import_draft(raw, "gmail-draft:${candidate.id}", message.threadId, date)?
+}
+
+priv struct DraftUpdate { remote: DraftResponse, draft: Draft }
+priv struct DraftSnapshot { id: str, state: str, kind: DraftKind }
+
+priv fn existing_draft(db: Database, remote: str) -> Option<DraftSnapshot> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT id, state, content FROM drafts WHERE remote_id = ?")?
+    defer finish(stmt)
+    bind_text(stmt, 1, remote)?
+    if !step(stmt)? { return .None }
+    let content = decode_json<Draft>(text(stmt, 2)?)?
+    .Some(DraftSnapshot { id: text(stmt, 0)?, state: text(stmt, 1)?, kind: content.kind.clone() })
+}
+
+priv fn reconcile_drafts(db: Database, missing: [str], updates: [DraftUpdate]) needs { Sqlite } fails { Error } {
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    for update in updates {
+        let remote = update.remote.id
+        let message = update.remote.message.id
+        let draft = update.draft.clone()
+        if existing_draft(db, remote)? is .Some(snapshot) {
+            if snapshot.state != "clean" {
+                run(db, "UPDATE drafts SET conflict = 1, remote_message = ? WHERE remote_id = ?",
+                    [.Text(message.clone()), .Text(remote.clone())])?
+                continue
+            }
+            draft.id = snapshot.id.clone()
+            draft.kind = snapshot.kind.clone()
+        }
+        run(db, "INSERT INTO drafts(id, content, updated_at, state, remote_id, remote_message) VALUES (?, ?, ?, 'clean', ?, ?)
+            ON CONFLICT(id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at, remote_message = excluded.remote_message
+            WHERE drafts.remote_id = excluded.remote_id AND drafts.state = 'clean'",
+            [.Text(draft.id.clone()), .Text(std.json.encode(draft)), .Int(draft.updated_at), .Text(remote.clone()), .Text(message.clone())])?
+        if Sqlite.changes(db.raw) != 1 { fail Error.InvalidData }
+    }
+    for remote in missing {
+        if remote.trim().is_empty() {
+            run(db, "UPDATE drafts SET state = 'failed', remote_id = NULL, remote_message = NULL, due = NULL,
+                failure = 'Missing draft ID. Check Gmail Drafts before editing the local copy.'
+                WHERE remote_id = ? AND state = 'clean'", [.Text(remote.clone())])?
+            continue
+        }
+        run(db, "DELETE FROM drafts WHERE remote_id = ? AND state IN ('clean', 'delete')", [.Text(remote.clone())])?
+        run(db, "UPDATE drafts SET remote_id = CASE WHEN state = 'send' THEN remote_id END,
+            remote_message = CASE WHEN state = 'send' THEN remote_message END, conflict = 1 WHERE remote_id = ?",
+            [.Text(remote.clone())])?
+    }
+    execute(db, "COMMIT")?
+}
+
+priv fn sync_remote_drafts(path: str, token: str) needs { Sqlite, Network, std.sys.Clock } fails { Error, NetworkError } {
+    let remote = list_remote_drafts(token)?
+    let seen = Map.new<str, str>()
+    let versions = {
+        let db = open(path)?
+        defer close(move db)
+        stored_draft_versions(db)?
+    }
+    for stored in versions {
+        if stored.message is .Some(message) { seen.insert(stored.remote.clone(), message.clone()) }
+    }
+    let updates = Vec.new<DraftUpdate>()
+    let listed = Set.new<str>()
+    for candidate in remote {
+        let _ = listed.insert(candidate.id.clone())
+        if seen.lookup(candidate.id) != .Some(candidate.message.id.clone()) {
+            let draft = import_remote_version(token, candidate)?
+            updates.push(DraftUpdate { remote: candidate.clone(), draft })
+            std.time.sleep(std.time.nanos(200000000))
+        }
+    }
+    let missing = Vec.new<str>()
+    for stored in versions {
+        if !listed.contains(stored.remote) { missing.push(stored.remote.clone()) }
+    }
+    if missing.is_empty() && updates.is_empty() { return }
+    let db = sync_writer(path)?
+    defer close(move db)
+    reconcile_drafts(db, missing, updates)?
+}

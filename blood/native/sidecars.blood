@@ -1,0 +1,172 @@
+namespace rune_mail.native
+
+@derive(std.Json)
+priv struct Snoozes {
+    owner: str = ""
+    threads: Map<str, i64> = Map.new()
+}
+
+priv fn sidecars(mut app: App) needs { Platform } {
+    let snooze_path = "${app.path}.snoozes.json"
+    app.snooze_source = private_read(snooze_path, 1048576) catch {
+        FileError { .. } => { app.snooze_writable = false
+            "" },
+    }
+    app.snoozes.owner = app.account.clone()
+    if !app.snooze_source.is_empty() {
+        let parsed = std.json.decode<Snoozes>(app.snooze_source) catch {
+            std.json.Bad { .. } => { app.snooze_writable = false
+                Snoozes {} },
+        }
+        if parsed.owner == app.account {
+            app.snoozes = parsed
+        } else {
+            app.snooze_writable = false
+        }
+    }
+    app.saved_path = saved_path(app)
+    app.saved_source = private_read(app.saved_path, 524288) catch {
+        FileError { .. } => { app.saved_writable = false
+            "" },
+    }
+    if !app.saved_source.is_empty() {
+        app.saved = std.json.decode<Vec<Vec<str>>>(app.saved_source) catch {
+            std.json.Bad { .. } => { app.saved_writable = false
+                [] },
+        }
+        let names = Set.new<str>()
+        for item in app.saved {
+            if item.len() != 2 || !valid_search_name(item[0]) || item[1].trim().is_empty()
+                || !names.insert(std.text.lower(item[0])) {
+                app.saved_writable = false
+            }
+        }
+        if !app.saved_writable { app.saved.clear() }
+    }
+    if !app.snooze_writable { app.state.notice = "Could not read local snoozes" }
+    if !app.saved_writable { app.state.notice = "Could not read saved searches" }
+}
+
+priv fn saved_path(app: App) -> str needs { Platform } {
+    let path = app.path.clone()
+    let payload = std.bytes.Bytes.with_capacity(128)
+    if app.unified {
+        payload.push_byte(1)
+        let first = true
+        for item in app.accounts {
+            if item.signed_out { continue }
+            if first {
+                path = item.path.clone()
+                first = false
+            }
+            let owner = std.text.lower(item.owner)
+            payload.push_u64_le(owner.len())
+            payload.push_str(owner)
+        }
+    } else {
+        if app.account.is_empty() { return "$path.saved-searches.json" }
+        let owner = std.text.lower(app.account)
+        payload.push_byte(0)
+        payload.push_u64_le(owner.len())
+        payload.push_str(owner)
+    }
+    "$path.saved-searches-${digest_hex(payload.view_of())}.json"
+}
+
+priv fn digest_hex(bytes: [u8]) -> str needs { Platform } {
+    let digest = Vec.filled<u8>(32, 0)
+    Platform.sha256(bytes, mut digest.items.slice_mut(0, 32))
+    let digit = "0123456789abcdef"
+    let hex = ""
+    for byte in digest {
+        let hi = (byte >> 4).to_u64()
+        let lo = (byte & 15).to_u64()
+        hex.push(digit[hi..hi + 1])
+        hex.push(digit[lo..lo + 1])
+    }
+    hex
+}
+
+priv fn valid_search_name(name: str) -> bool {
+    if name.is_empty() || name.trim() != name { return false }
+    let count: u64 = 0
+    for cp in name.chars() {
+        if cp < 32 || (cp >= 127 && cp <= 159) { return false }
+        count += 1
+    }
+    count <= 80
+}
+
+priv fn save_search(mut app: App, input: str) -> Effect needs { Platform } {
+    let name = input.trim()
+    if !valid_search_name(name) {
+        app.state.notice = "Enter a name of 1–80 characters"
+        return .None
+    }
+    for item in app.saved {
+        if std.text.lower(item[0]) == std.text.lower(name) {
+            app.state.notice = "This name already exists"
+            return .None
+        }
+    }
+    let next = app.saved.clone()
+    next.push([name.clone(), app.state.query.clone()])
+    next.sort_by { a, b => std.text.lower(a[0]).cmp(std.text.lower(b[0])) }
+    if write_saved(mut app, move next) {
+        app.state.overlay = .None
+        app.state.notice = "Saved search"
+    }
+    .None
+}
+
+priv fn write_saved(mut app: App, move next: Vec<Vec<str>>) -> bool needs { Platform } {
+    let content = std.json.encode(next)
+    if !app.saved_writable || !private_write(app.saved_path, app.saved_source, content, 524288) {
+        app.state.notice = "Could not write saved searches"
+        return false
+    }
+    app.saved_source = content
+    app.saved = move next
+    true
+}
+
+priv fn snooze_action(mut app: App, option: str) -> Effect needs { Platform, std.sys.Clock } {
+    let now = now_ms()
+    let target = route(app, app.state.selected_id)
+    let id = target.id.clone()
+    if id.is_empty() || id.contains("|") || target.owner.is_empty() { return .None }
+    let path = "${target.path}.snoozes.json"
+    let source = private_read(path, 1048576) catch {
+        FileError { .. } => { app.state.notice = "Could not read local snoozes"; return .None },
+    }
+    let old = if source.is_empty() { Snoozes { owner: target.owner.clone() } } else {
+        std.json.decode<Snoozes>(source) ?? Snoozes {}
+    }
+    if old.owner != target.owner || (target.path == app.path && !app.snooze_writable) {
+        app.state.notice = "Could not read local snoozes"
+        return .None
+    }
+    let next = Snoozes { owner: target.owner.clone() }
+    old.threads.for_each { key, deadline =>
+        if deadline > now && key != id { next.threads.insert(key.clone(), deadline) }
+    }
+    let until = match option {
+        "hour" => now + 3600000,
+        "tomorrow" => Platform.tomorrow_morning(),
+        "week" => now + 604800000,
+        _ => 0,
+    }
+    if until > now { next.threads.insert(id.clone(), until) }
+    let content = std.json.encode(next)
+    app.state.overlay = .None
+    if !private_write(path, source, content, 1048576) {
+        app.state.notice = "Could not save this snooze"
+        return .None
+    }
+    if target.path == app.path {
+        app.snoozes = next
+        app.snooze_source = content
+    }
+    app.state.notice = if until > now { "Snoozed until ${std.time.format_civil(civil_time(until), "%b %d %H:%M")}" } else { "Snooze cancelled" }
+    .Reload
+}

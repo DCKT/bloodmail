@@ -1,0 +1,105 @@
+namespace mail
+
+priv fn action_fixture() -> Database needs { Sqlite } fails { Error } {
+    let db = open_flags(":memory:", 6, 0)?
+    errdefer close(move db)
+    execute(db, "PRAGMA foreign_keys = ON")?
+    migrate(db)?
+    execute(db, "INSERT INTO messages(id, thread_id, internal_date, subject, snippet, from_addr) VALUES
+        ('a1','a',1000,'Hello','old','Mina <mina@example.invalid>'),
+        ('a2','a',1200,'Re: Hello','new','Jules <jules@example.invalid>'),
+        ('a3','a',1300,'Re: Hello','hidden','Bo <bo@example.invalid>'),
+        ('b1','b',1100,'Other','other','Mina <mina@example.invalid>')")?
+    execute(db, "INSERT INTO message_labels VALUES ('a1','INBOX'),('a1','UNREAD'),('a2','INBOX'),('a2','UNREAD'),
+        ('a3','TRASH'),('a3','UNREAD'),('b1','INBOX')")?
+    refresh_thread(db, "a")?
+    refresh_thread(db, "b")?
+    move db
+}
+
+test "optimistic group writes update summaries and cancel locally on undo" {
+    provide { Sqlite } {
+        let db = action_fixture()?
+        defer close(move db)
+        assert list(db, "INBOX", 2, 0)?[0].last_date == 1200
+        assert list(db, "INBOX", 2, 0)?[0].unread_count == 2
+        let starred = apply_action(db, "star", ["a"], .None, 1000)?
+        assert starred.pending == 1
+        let pending = next_pending(db, 1000)?
+        let .Some(op) = pending else { assert false
+            return }
+        assert op.target == .Some("a2")
+        assert message_labels(db, "a2")?.contains("STARRED")
+        assert !message_labels(db, "a3")?.contains("STARRED")
+        let archive = apply_action(db, "archive", ["a", "b", "a", "absent"], .None, 1001)?
+        assert archive.touched == ["a", "b"]
+        assert archive.pending == 3
+        assert count(db, "INBOX")? == 0
+        let undone = undo_action(db, archive.group, 1002)?
+        assert undone.pending == 1
+        assert count(db, "INBOX")? == 2
+        assert message_labels(db, "a2")?.contains("STARRED")
+        assert undo_action(db, starred.group, 62000)?.touched.is_empty()
+    }
+}
+
+test "in-flight inverse is discarded with failed original and never blocks another thread" {
+    provide { Sqlite } {
+        let db = action_fixture()?
+        defer close(move db)
+        let original = apply_action(db, "archive", ["a"], .None, 1)?
+        let .Some(op) = next_pending(db, 1)? else { assert false
+            return }
+        assert mark_in_flight(db, op.id)?
+        let undone = undo_action(db, original.group, 2)?
+        assert undone.pending == 3
+        assert count(db, "INBOX")? == 2
+        let _ = apply_action(db, "star", ["b"], .None, 3)?
+        let .Some(other) = next_pending(db, 3)? else { assert false
+            return }
+        assert other.thread_id == "b"
+        fail_op(db, op)?
+        assert pending_count(db)? == 1
+        assert count(db, "INBOX")? == 2
+        assert message_labels(db, "b1")?.contains("STARRED")
+    }
+}
+
+test "confirmed actions survive queue pruning and undo preserves newer labels" {
+    provide { Sqlite } {
+        let db = action_fixture()?
+        defer close(move db)
+        let action = apply_action(db, "archive", ["a"], .None, 1)?
+        let .Some(op) = next_pending(db, 1)? else { assert false
+            return }
+        assert mark_in_flight(db, op.id)?
+        confirm_op(db, op, [MessageLabels { id: "a2", labels: ["STARRED", "UNREAD"] }], .Some("101"))?
+        assert confirm_sync(db, 100, 2)? == 0
+        assert confirm_sync(db, 101, 3)? == 1
+        assert count(db, "INBOX")? == 1
+        let inverse = undo_action(db, action.group, 5)?
+        assert inverse.pending == 2
+        assert count(db, "INBOX")? == 2
+        assert message_labels(db, "a2")?.contains("STARRED")
+    }
+}
+
+test "mark read updates unread aggregates without replacing folder membership" {
+    provide { Sqlite } {
+        let db = action_fixture()?
+        defer close(move db)
+        let before = inbox_summary(db, "a")?
+        let outcome = apply_action(db, "read", ["a"], .None, 1000)?
+        let .Some(old) = before else { assert false
+            return }
+        let .Some(updated) = inbox_summary(db, "a")? else { assert false
+            return }
+        assert updated.unread_count == 0
+        assert updated.last_date == old.last_date
+        assert updated.message_count == old.message_count
+        assert count(db, "UNREAD")? == 0
+        let reversed = undo_action(db, outcome.group, 1001)?
+        assert reversed.touched == ["a"]
+        assert unread_count(db, "INBOX")? == 1
+    }
+}

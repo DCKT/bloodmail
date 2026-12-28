@@ -1,0 +1,238 @@
+namespace rune_mail.native
+
+priv struct Account {
+    owner: str
+    path: str
+    signed_out: bool = false
+}
+
+priv struct Route {
+    id: str = ""
+    path: str = ""
+    owner: str = ""
+}
+
+priv fn route(app: App, id: str) -> Route {
+    app.routes.lookup(id) ?? Route { id: id.clone(), path: app.path.clone(), owner: app.account.clone() }
+}
+
+priv fn read_snoozes(account: Account) -> Snoozes needs { Platform } {
+    let source = private_read("${account.path}.snoozes.json", 1048576) ?? ""
+    let snoozes = std.json.decode<Snoozes>(source) ?? Snoozes {}
+    if snoozes.owner != account.owner { return Snoozes {} }
+    snoozes
+}
+
+priv fn signed_out(path: str) -> bool needs { Platform } {
+    (private_read("$path.signed-out", 32) ?? "") == "1"
+}
+
+priv fn existing_account(path: str) -> Option<str> needs { mail.Sqlite } fails { mail.Error } {
+    let db = mail.open(path)?
+    defer mail.close(move db)
+    mail.account(db)?
+}
+
+priv fn catalog(primary: str, fixture: bool) -> Vec<Account> needs { std.sys.Fs, mail.Sqlite, Platform } {
+    let accounts: Vec<Account> = []
+    let names = Set.new<str>()
+    let owner = existing_account(primary) ?? .None
+    if owner is .Some(address) {
+        accounts.push(Account { owner: address.clone(), path: primary.clone(), signed_out: signed_out(primary) })
+        let _ = names.insert(std.text.lower(address))
+    }
+    let directory = "$primary.accounts"
+    let entries = std.sys.Fs.list(directory) ?? []
+    for entry in entries {
+        if entry.kind != .File || entry.name.len() != 67 || !entry.name.ends_with(".db") { continue }
+        let path = "$directory/${entry.name}"
+        if fixture && !fixture_allowed(path) { continue }
+        let account = existing_account(path) ?? .None
+        if account is .Some(address) {
+            let lower = std.text.lower(address)
+            if "${digest_hex(std.bytes.of_str(lower))}.db" == entry.name && names.insert(lower.clone()) {
+                accounts.push(Account { owner: address.clone(), path: path.clone(), signed_out: signed_out(path) })
+            }
+        }
+    }
+    accounts.sort_by { a, b => std.text.lower(a.owner).cmp(std.text.lower(b.owner)) }
+    accounts
+}
+
+priv fn worker(mut app: App, mode: str, path: str) needs { Platform } {
+    if !app.live { return }
+    if Platform.run_worker(std.bytes.of_str(mode), std.bytes.of_str(path), app.preferences.days.to_u32()) != 0 {
+        app.state.notice = "Could not start the mail worker"
+        return
+    }
+    app.worker = mode.clone()
+}
+
+priv fn start_sync(mut app: App) needs { Platform, mail.Sqlite } fails { mail.Error } {
+    for item in app.accounts {
+        if item.signed_out || (!app.unified && item.path != app.path) { continue }
+        let db = mail.open(item.path)?
+        defer mail.close(move db)
+        app.arrivals.insert(item.path.clone(), mail.arrivals(db)?)
+        worker(mut app, "sync", item.path)
+    }
+}
+
+priv fn poll_arrivals(mut app: App) needs { Platform, mail.Sqlite } {
+    for item in app.accounts {
+        if item.signed_out || (!app.unified && item.path != app.path) { continue }
+        let db = mail.open(item.path) ?? continue
+        defer mail.close(move db)
+        let count = mail.arrivals(db) ?? continue
+        let prior = app.arrivals.lookup(item.path) ?? count
+        app.arrivals.insert(item.path.clone(), count)
+        if app.preferences.notifications && count > prior { Platform.notify(count - prior) }
+    }
+}
+
+priv fn secondary_changed(app: App) -> bool needs { Platform } {
+    for account in app.accounts {
+        if !account.signed_out && Platform.changed(std.bytes.of_str(account.path)) { return true }
+    }
+    false
+}
+
+priv fn search_online(mut app: App) needs { Platform } {
+    app.online.clear()
+    if !app.live || app.state.query.is_empty() { return }
+    for item in app.accounts {
+        if item.signed_out || (!app.unified && item.path != app.path) { continue }
+        if Platform.search(std.bytes.of_str(item.path), std.bytes.of_str(app.state.query)) != 0 {
+            app.state.notice = "Could not start online search"
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct SearchResult {
+    path: str
+    query: str
+    ids: Vec<str>
+    success: bool
+}
+
+priv fn search_result(mut app: App, text: str) -> Effect {
+    let result = std.json.decode<SearchResult>(text) ?? return .None
+    if result.query != app.state.query { return .None }
+    if !result.success {
+        app.state.notice = "Online search unavailable"
+        return .None
+    }
+    app.online.insert(result.path.clone(), result.ids.clone())
+    .Reload
+}
+
+priv fn switch_account(mut app: App, account: Account, unified: bool) -> Effect needs { Platform } {
+    app.switch_path = account.path.clone()
+    app.switch_unified = unified
+    if unified || account.signed_out { app.state.intent = "" }
+    if !app.live { return .Quit }
+    let active = "${app.primary}.accounts/active"
+    let expected = private_read(active, 65536) ?? ""
+    let _ = private_write(active, expected, account.owner, 65536)
+    .Quit
+}
+
+priv fn account_action(mut app: App, action: str) -> Option<Effect>
+    needs { mail.Sqlite, Platform, std.sys.Fs } {
+    if !app.live && app.accounts.is_empty() { return .None }
+    let chunks = action.split("/")
+    if chunks.len() == 2 && chunks[0] == "account" {
+        if chunks[1] == "all" {
+            if !app.pending_mailto.is_empty() { return .Some(.None) }
+            for item in app.accounts {
+                if !item.signed_out { return .Some(switch_account(mut app, item, true)) }
+            }
+            return .Some(.None)
+        }
+        let index = std.num.parse_u64(chunks[1]) ?? app.accounts.len()
+        if app.accounts.get_view(index) is .Some(account) {
+            if !app.pending_mailto.is_empty() && account.signed_out { return .Some(.None) }
+            let item = account.clone()
+            return .Some(switch_account(mut app, item, false))
+        }
+        return .Some(.None)
+    }
+    if !app.live { return .None }
+    if action.starts_with("worker/add/0/") {
+        let path = action[13..action.len()].clone()
+        let candidates = catalog(app.primary, false)
+        for item in candidates {
+            if path == item.path && path != app.primary {
+                let marker = "$path.signed-out"
+                if !private_write(marker, private_read(marker, 32) ?? "", "", 32) {
+                    app.state.notice = "Could not update account status"
+                    return .Some(.None)
+                }
+                app.accounts = catalog(app.primary, false)
+                app.state.intent = ""
+                let account = item.clone()
+                return .Some(switch_account(mut app, account, true))
+            }
+        }
+        app.state.notice = "Could not identify the new account"
+        return .Some(.None)
+    }
+    if chunks.len() == 3 && chunks[0] == "worker" {
+        app.worker = ""
+        if chunks[2] == "0" && chunks[1] == "login" {
+            let path = app.path.clone()
+            let marker = "$path.signed-out"
+            let _ = private_write(marker, private_read(marker, 32) ?? "", "", 32)
+            app.accounts = catalog(app.primary, false)
+            for item in app.accounts {
+                if !item.signed_out {
+                    app.state.intent = ""
+                    let account = item.clone()
+                    let combined = app.accounts.len() > 1
+                    return .Some(switch_account(mut app, account, combined))
+                }
+            }
+        } else if chunks[2] == "0" && chunks[1] == "logout" {
+            let marker = "${app.path}.signed-out"
+            let _ = private_write(marker, private_read(marker, 32) ?? "", "1", 32)
+            app.accounts = catalog(app.primary, false)
+            for item in app.accounts {
+                if !item.signed_out {
+                    let account = item.clone()
+                    return .Some(switch_account(mut app, account, true))
+                }
+            }
+            app.can_write = false
+            app.state.notice = "Signed out"
+            app.state.overlay = .Accounts
+            app.rows.clear()
+            app.messages.clear()
+            return .Some(.None)
+        }
+        app.state.notice = if chunks[1] == "login" || chunks[1] == "add" { "Google authorization did not complete" } else { "Mail worker stopped" }
+        return .Some(.None)
+    }
+    if action == "account_login" || action == "account_add" {
+        if app.worker == "login" || app.worker == "add" || app.worker == "logout" { return .Some(.None) }
+        Platform.stop_worker()
+        app.worker = ""
+        let additional = action == "account_add"
+        let path = if additional { app.primary.clone() } else { app.path.clone() }
+        worker(mut app, if additional { "add" } else { "login" }, path)
+        return .Some(.None)
+    }
+    if action == "account_logout" {
+        app.state.overlay = .SignOut
+        return .Some(.None)
+    }
+    if action == "account_logout_confirm" {
+        Platform.stop_worker()
+        app.worker = ""
+        app.state.overlay = .None
+        let path = app.path.clone()
+        worker(mut app, "logout", path)
+        return .Some(.None)
+    }
+    .None
+}

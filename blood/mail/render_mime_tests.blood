@@ -1,0 +1,55 @@
+namespace mail
+
+test "MIME reply matches the shipped golden message" {
+    let source = Draft {
+        id: "fixture"
+        to: [Mailbox { name: .Some("José"), address: "j@example.com" }]
+        cc: [Mailbox { address: "a@x.com" }]
+        bcc: [Mailbox { address: "b@x.com" }]
+        subject: "Re: café"
+        body: "é= \n> Hello"
+        in_reply_to: .Some("parent@x")
+        references: ["first@x", "parent@x"]
+    }
+    let raw = render_mime(source, Mailbox { address: "me@example.com" }, "1", 0)?
+    let expected = """
+From: me@example.com
+Date: Thu, 1 Jan 1970 00:00:00 +0000
+Message-ID: <00000000000000000000000000000001@rune-mail.local>
+To: =?UTF-8?B?Sm9zw6k=?= <j@example.com>
+Cc: a@x.com
+Bcc: b@x.com
+Subject: =?UTF-8?B?UmU6IGNhZsOp?=
+In-Reply-To: <parent@x>
+References: <first@x>
+ <parent@x>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+=C3=A9=3D=20
+> Hello
+""".replace("\n", "\r\n")
+    expected.push("\r\n")
+    assert raw == expected
+    assert send_hex("340282366920938463463374607431768211455")? == "ffffffffffffffffffffffffffffffff"
+    assert (try send_hex("340282366920938463463374607431768211456")).is_err()
+}
+
+test "MIME escapes headers and nests plain text and styled HTML before attachments" {
+    let source = Draft {
+        id: "fixture"
+        subject: "Hello"
+        body: "<é&"
+        formatting: [FormatRange { start: 0, end: 3, style: .Bold }, FormatRange { start: 1, end: 4, style: .Italic }]
+        attachments: [Attachment { name: "café.pdf", bytes: "AAE=" }]
+    }
+    let from = Mailbox { address: "me@example.com" }
+    let raw = render_mime(source, from, "1", 0)?
+    assert raw.contains("multipart/mixed")
+    assert raw.contains("multipart/alternative")
+    assert styled_html(source).contains("<strong>&lt;</strong><strong><em>é</em></strong><em>&amp;</em>")
+    assert raw.contains("filename*=utf-8''caf%C3%A9.pdf\r\n\r\nAAE=\r\n")
+    source.subject = "hi\r\nBcc: unwanted@example.com"
+    assert (try validate_draft(source, from)).is_err()
+}

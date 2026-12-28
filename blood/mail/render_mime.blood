@@ -1,0 +1,276 @@
+namespace mail
+
+priv const HEX_UPPER: str = "0123456789ABCDEF"
+priv const HEX_LOWER: str = "0123456789abcdef"
+priv const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024
+
+/// The shipped database stores a 128-bit send ID as decimal text.
+priv fn send_hex(id: str) -> str fails { Error } {
+    if id.is_empty() || id.len() > 39 || (id.len() > 1 && id.starts_with("0")) { fail Error.InvalidData }
+    let digits: Vec<u8> = Vec.filled(32, 0)
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_digit(c) { fail Error.InvalidData }
+        let carry = c.to_u64() - 48
+        for j in 0..32 {
+            let at = 31 - j
+            let n = digits[at].to_u64() * 10 + carry
+            digits.replace(at, (n % 16).to_u8()) ?? 0
+            carry = n / 16
+        }
+        if carry != 0 { fail Error.InvalidData }
+    }
+    let result = ""
+    for digit in digits {
+        let at = digit.to_u64()
+        result.push(HEX_LOWER[at..at + 1])
+    }
+    result
+}
+
+priv fn check_header(value: str) fails { Error } {
+    for c in value.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { fail Error.InvalidData }
+    }
+}
+
+priv fn encoded_words(value: str) -> str {
+    let output = ""
+    let start: u64 = 0
+    while start < value.len() {
+        let end = value.floor_char_boundary(std.num.min(value.len(), start + 42))
+        if start != 0 { output.push("\r\n ") }
+        let bytes: [u8] = value[start..end]
+        output.push("=?UTF-8?B?${std.enc.base64_str(bytes, .Standard)}?=")
+        start = end
+    }
+    output
+}
+
+priv fn mailbox_value(box: Mailbox) -> str fails { Error } {
+    let address = box.address
+    if !std.text.is_ascii(address) { fail Error.InvalidData }
+    check_header(address)?
+    let parts = address.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { fail Error.InvalidData }
+    for i in 0..address.len() {
+        let c = address.byte(i)
+        if c == 32 || c == 44 || c == 59 || c == 60 || c == 62 || c == 34 || c == 92 || c == 40 || c == 41 || c == 58 {
+            fail Error.InvalidData
+        }
+    }
+    if box.name is .Some(name) {
+        check_header(name)?
+        let label = if std.text.is_ascii(name) && name.len() < 60 {
+            "\"${name.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+        } else { encoded_words(name) }
+        return "$label <$address>"
+    }
+    address.clone()
+}
+
+priv fn address_header(mut output: str, key: str, list: [Mailbox]) fails { Error } {
+    if list.len == 0 { return }
+    let parts = Vec.new<str>()
+    for box in list { parts.push(mailbox_value(box)?) }
+    output.push("$key: ${std.text.join(parts, ",\r\n ")}\r\n")
+}
+
+priv fn check_message_id(id: str) fails { Error } {
+    check_header(id)?
+    if id.contains("<") || id.contains(">") || id.contains(" ") || !std.text.is_ascii(id) { fail Error.InvalidData }
+}
+
+priv fn attachment_size(file: Attachment) -> u64 fails { Error } {
+    let len = file.bytes.len()
+    if len % 4 != 0 || len > ((MAX_ATTACHMENT_BYTES + 2) / 3) * 4 { fail Error.InvalidData }
+    let padding: u64 = if file.bytes.ends_with("==") { 2 } else if file.bytes.ends_with("=") { 1 } else { 0 }
+    (len / 4) * 3 - padding
+}
+
+pub fn validate_draft(draft: Draft, from: Mailbox) fails { Error } {
+    let _ = mime_headers(draft, from, "00000000000000000000000000000000", 0)?
+}
+
+priv fn two_digits(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn mime_date(ms: i64) -> str fails { Error } {
+    let seconds = if ms >= 0 { ms / 1000 } else { (ms + 1) / 1000 - 1 }
+    let days = if seconds >= 0 { seconds / 86400 } else { (seconds + 1) / 86400 - 1 }
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY { fail Error.InvalidData }
+    let date = std.time.civil_from_days(days)
+    let weekday = std.time.weekday_short(std.time.weekday(date))
+    let month = std.time.month_short(date.month)
+    let day: u8 = date.day
+    let seconds_today = seconds - days * 86400
+    "$weekday, ${day} $month ${date.year} ${two_digits(seconds_today / 3600)}:${two_digits(seconds_today / 60 % 60)}:${two_digits(seconds_today % 60)} +0000"
+}
+
+priv fn mime_headers(draft: Draft, from: Mailbox, hex: str, at_ms: i64) -> str fails { Error } {
+    if draft.attachments.len() > 100 { fail Error.InvalidData }
+    let bytes: u64 = 0
+    for file in draft.attachments {
+        bytes += attachment_size(file)?
+        if bytes > MAX_ATTACHMENT_BYTES || file.name.len() > 255 { fail Error.InvalidData }
+    }
+    for range in draft.formatting {
+        if range.start >= range.end || range.end > draft.body.len() ||
+            !draft.body.is_char_boundary(range.start) || !draft.body.is_char_boundary(range.end) {
+            fail Error.InvalidData
+        }
+    }
+    let output = "From: ${mailbox_value(from)?}\r\nDate: ${mime_date(at_ms)?}\r\nMessage-ID: <$hex@rune-mail.local>\r\n"
+    address_header(mut output, "To", draft.to)?
+    address_header(mut output, "Cc", draft.cc)?
+    address_header(mut output, "Bcc", draft.bcc)?
+    check_header(draft.subject)?
+    let subject = if std.text.is_ascii(draft.subject) && draft.subject.len() < 68 && !draft.subject.contains("=?") {
+        draft.subject.clone()
+    } else { encoded_words(draft.subject) }
+    output.push("Subject: $subject\r\n")
+    if draft.in_reply_to is .Some(id) {
+        check_message_id(id)?
+        output.push("In-Reply-To: <$id>\r\n")
+    }
+    if !draft.references.is_empty() {
+        for id in draft.references { check_message_id(id)? }
+        output.push("References: <${std.text.join(draft.references, ">\r\n <")}>\r\n")
+    }
+    for line in output.lines() {
+        if line.len() > 998 { fail Error.InvalidData }
+    }
+    output.push("MIME-Version: 1.0\r\n")
+    output
+}
+
+priv fn percent_escape(mut output: str, byte: u8, prefix: str) {
+    let a = (byte / 16).to_u64()
+    let b = (byte % 16).to_u64()
+    output.push(prefix)
+    output.push(HEX_UPPER[a..a + 1])
+    output.push(HEX_UPPER[b..b + 1])
+}
+
+priv fn quoted_printable(mut output: str, body: str) {
+    let normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = normalized.split("\n")
+    let count = if normalized.ends_with("\n") || normalized.is_empty() { lines.len() - 1 } else { lines.len() }
+    for index in 0..count {
+        let line = lines[index]
+        let column: u64 = 0
+        for i in 0..line.len() {
+            let byte = line.byte(i)
+            let literal = (byte >= 33 && byte <= 60) || (byte >= 62 && byte <= 126) || (byte == 32 && i + 1 < line.len())
+            let width: u64 = if literal { 1 } else { 3 }
+            if column + width > 75 {
+                output.push("=\r\n")
+                column = 0
+            }
+            if literal { output.push(line[i..i + 1]) } else { percent_escape(mut output, byte, "=") }
+            column += width
+        }
+        output.push("\r\n")
+    }
+}
+
+priv fn style_index(style: TextStyle) -> u64 {
+    match style { .Bold => 0, .Italic => 1, .Underline => 2 }
+}
+
+priv fn html_escape(mut output: str, body: str, start: u64, end: u64) {
+    let pos = start
+    while pos < end {
+        let next = std.text.decode_char(body, pos)
+        match body.byte(pos) {
+            38 => output.push("&amp;")
+            60 => output.push("&lt;")
+            62 => output.push("&gt;")
+            34 => output.push("&quot;")
+            39 => output.push("&#39;")
+            10 => output.push("<br>")
+            13 => { if pos + 1 >= body.len() || body.byte(pos + 1) != 10 { output.push("<br>") } }
+            _ => output.push(body[pos..pos + next.len])
+        }
+        pos += next.len
+    }
+}
+
+@derive(Copy)
+priv struct Change { pos: u64, style: u64, delta: i64 }
+
+priv fn styled_html(draft: Draft) -> str {
+    let openings = ["<strong>", "<em>", "<u>"]
+    let closings = ["</strong>", "</em>", "</u>"]
+    let changes = Vec.new<Change>()
+    for range in draft.formatting {
+        let style = style_index(range.style)
+        changes.push(Change { pos: range.start, style, delta: 1 })
+        changes.push(Change { pos: range.end, style, delta: -1 })
+    }
+    changes.push(Change { pos: draft.body.len(), style: 0, delta: 0 })
+    changes.sort_by { first, second => if first.pos < second.pos { .Less } else if first.pos > second.pos { .Greater } else { .Equal } }
+    let active: Vec<i64> = [0, 0, 0]
+    let html = "<div style=\"white-space:pre-wrap\">"
+    let pos: u64 = 0
+    for change in changes {
+        if pos < change.pos {
+            for i in 0..3 {
+                if active[i] > 0 { html.push(openings[i]) }
+            }
+            html_escape(mut html, draft.body, pos, change.pos)
+            for i in 0..3 {
+                let tag = 2 - i
+                if active[tag] > 0 { html.push(closings[tag]) }
+            }
+            pos = change.pos
+        }
+        let count = active[change.style] + change.delta
+        let _ = active.replace(change.style, count) ?? 0
+    }
+    html.push("</div>")
+    html
+}
+
+pub fn render_mime(draft: Draft, from: Mailbox, id: str, at_ms: i64) -> str fails { Error } {
+    let hex = send_hex(id)?
+    let output = mime_headers(draft, from, hex, at_ms)?
+    let mixed = "=_rune_$hex"
+    let alt = "=_alternative_$hex"
+    if !draft.attachments.is_empty() {
+        output.push("Content-Type: multipart/mixed; boundary=\"$mixed\"\r\n\r\n--$mixed\r\n")
+    }
+    if !draft.formatting.is_empty() {
+        output.push("Content-Type: multipart/alternative; boundary=\"$alt\"\r\n\r\n--$alt\r\n")
+    }
+    output.push("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
+    quoted_printable(mut output, draft.body)
+    if !draft.formatting.is_empty() {
+        if draft.body.ends_with("\n") || draft.body.ends_with("\r") { output.push("\r\n") }
+        output.push("--$alt\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
+        quoted_printable(mut output, styled_html(draft))
+        output.push("--$alt--\r\n")
+    }
+    for file in draft.attachments {
+        let encoded: [u8] = file.bytes
+        let _ = std.enc.base64_decode_vec_with(encoded, .Standard, .Strict) ?? fail Error.InvalidData
+        output.push("--$mixed\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment;\r\n filename*=utf-8''")
+        for i in 0..file.name.len() {
+            let byte = file.name.byte(i)
+            if std.text.is_ascii_alnum(byte) || byte == 46 || byte == 45 || byte == 95 {
+                output.push(file.name[i..i + 1])
+            } else { percent_escape(mut output, byte, "%") }
+        }
+        output.push("\r\n\r\n")
+        let start: u64 = 0
+        while start < file.bytes.len() {
+            let stop = std.num.min(start + 76, file.bytes.len())
+            output.push(file.bytes[start..stop])
+            output.push("\r\n")
+            start = stop
+        }
+    }
+    if !draft.attachments.is_empty() { output.push("--$mixed--\r\n") }
+    output
+}

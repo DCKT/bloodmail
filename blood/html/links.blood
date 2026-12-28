@@ -1,0 +1,104 @@
+namespace rune_mail.html
+
+@derive(Copy, Eq)
+priv enum Script { Latin, Greek, Cyrillic, Other }
+
+priv fn script(char: std.text.Char) -> Option<Script> {
+    if (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') || (char >= 192 && char <= 591) { return .Some(.Latin) }
+    if char >= 880 && char <= 1023 { return .Some(.Greek) }
+    if char >= 1024 && char <= 1327 { return .Some(.Cyrillic) }
+    if std.text.is_alphabetic(char) { return .Some(.Other) }
+    .None
+}
+
+priv fn script_warning(host: str) -> Option<str> {
+    let decoded = std.url.domain_to_unicode(host) ?? host.clone()
+    for label in decoded.split(".") {
+        let seen: Option<Script> = .None
+        for char in label.chars() {
+            let .Some(kind) = script(char) else { continue }
+            if seen.is_some() && seen != .Some(kind) { return .Some("Domain mixes writing systems") }
+            seen = .Some(kind)
+        }
+    }
+    for label in host.split(".") {
+        if label.starts_with("xn--") { return .Some("Internationalized domain (Punycode)") }
+    }
+    .None
+}
+
+priv fn mail_host(address: str) -> str {
+    let at = address.rfind("@") catch { NotFound { .. } => return "" }
+    let domain = address[at + 1..address.len()].trim()
+    std.url.domain_to_ascii(domain) ?? ""
+}
+
+priv fn link_host(url: std.url.Url) -> str {
+    if url.scheme != "mailto" { return url.host.clone() }
+    let path = ""
+    std.url.decode_component(url.path, mut path) catch { std.Malformed { .. } => return "" }
+    let first = path.find(",") ?? path.len()
+    mail_host(path[0..first])
+}
+
+priv fn host_text(text: str) -> str {
+    let label = std.text.lower(strip_format(text)).replace("。", ".").replace("．", ".").replace("｡", ".")
+    let start = label.find("https://") ?? (label.find("http://") ?? label.len())
+    if start < label.len() {
+        let url = label[start..label.len()].trim()
+        let end = url.find(" ") ?? url.len()
+        let parsed = std.url.parse(url[0..end]) catch { std.Malformed { .. } => return "" }
+        return parsed.host.clone()
+    }
+    for part in label.replace("(", " ").replace(")", " ").replace("<", " ").replace(">", " ").replace("\"", " ").split(" ") {
+        let token = part.trim()
+        let end = token.len()
+        while end > 0 {
+            match token.byte(end - 1) {
+                44 | 46 | 58 | 59 | 33 | 63 => end -= 1
+                _ => break
+            }
+        }
+        let candidate = token[0..end].clone()
+        if candidate.contains("@") { return mail_host(candidate) }
+        if candidate.contains(".") && !candidate.contains("/") {
+            let host = std.url.domain_to_ascii(candidate) ?? ""
+            if host.contains(".") { return host }
+        }
+    }
+    ""
+}
+
+priv fn similar_host(shown: str, actual: str) -> bool {
+    shown == actual || shown.ends_with(".$actual") || actual.ends_with(".$shown")
+}
+
+priv fn visible_link_label(from: u64, depth: u64, mut output: str, mut budget: u64) needs { Parser } {
+    if depth > 64 { return }
+    let node = from
+    while node != 0 && budget > 0 && output.len() <= 2048 {
+        budget -= 1
+        if Parser.is_element(node) != 0 {
+            let name = read_string(Parser.name(node))
+            if !skip_subtree(name) && name != "style" {
+                visible_link_label(Parser.child(node), depth + 1, mut output, mut budget)
+            }
+        } else {
+            let text = read_string(Parser.text(node))
+            if text.len() <= 2048 { output.push(text) }
+        }
+        node = Parser.sibling(node)
+    }
+}
+
+priv fn check_link_label(mut context: RenderContext, index: u64, node: u64) needs { Parser } {
+    if context.links.len() != index + 1 || context.links[index].suspicious.is_some() { return }
+    let label = ""
+    let budget: u64 = 256
+    visible_link_label(Parser.child(node), 0, mut label, mut budget)
+    let shown = host_text(label)
+    let host = context.links[index].host
+    if !shown.is_empty() && !host.is_empty() && !similar_host(shown, host) {
+        context.links[index].suspicious = .Some("Visible link names another domain ($shown)")
+    }
+}

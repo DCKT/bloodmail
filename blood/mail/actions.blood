@@ -1,0 +1,490 @@
+namespace mail
+
+pub struct ApplyResult {
+    pub group: i64
+    pub touched: Vec<str>
+    pub pending: u64
+}
+
+@derive(std.Json)
+pub struct PendingMessage {
+    pub id: str
+    pub base: Vec<str>
+    @std.Json(omit_empty) pub target: Option<Vec<str>> = .None
+}
+
+pub struct PendingOp {
+    pub id: i64
+    pub group: i64
+    pub kind: str
+    pub thread_id: str
+    pub target: Option<str>
+    pub label: Option<str>
+    pub messages: Vec<PendingMessage>
+    pub adds: Vec<str>
+    pub removes: Vec<str>
+    pub attempts: u64
+}
+
+@derive(std.Json)
+priv struct UndoMessage {
+    priv id: str
+    @std.Json(omit_empty) priv added: Vec<str> = []
+    @std.Json(omit_empty) priv removed: Vec<str> = []
+}
+
+priv struct UndoEffect {
+    priv thread_id: str
+    priv op_id: i64
+    priv state: Option<str>
+    priv messages: Vec<UndoMessage>
+}
+
+priv struct LabelDelta {
+    priv adds: Vec<str>
+    priv removes: Vec<str>
+}
+
+priv fn op_delta(kind: str, label: Option<str>) -> LabelDelta fails { Error } {
+    match kind {
+        "archive" => LabelDelta { adds: [], removes: ["INBOX"] }
+        "move_to_inbox" => LabelDelta { adds: ["INBOX"], removes: [] }
+        "trash" => LabelDelta { adds: ["TRASH"], removes: ["INBOX"] }
+        "untrash" => LabelDelta { adds: [], removes: ["TRASH"] }
+        "spam" => LabelDelta { adds: ["SPAM"], removes: ["INBOX"] }
+        "not_spam" => LabelDelta { adds: ["INBOX"], removes: ["SPAM"] }
+        "star" => LabelDelta { adds: ["STARRED"], removes: [] }
+        "unstar" => LabelDelta { adds: [], removes: ["STARRED"] }
+        "read" => LabelDelta { adds: [], removes: ["UNREAD"] }
+        "unread" => LabelDelta { adds: ["UNREAD"], removes: [] }
+        "add_label" => {
+            let .Some(value) = label else { fail Error.InvalidAction }
+            LabelDelta { adds: [value.clone()], removes: [] }
+        }
+        "remove_label" => {
+            let .Some(value) = label else { fail Error.InvalidAction }
+            LabelDelta { adds: [], removes: [value.clone()] }
+        }
+        _ => fail Error.InvalidAction
+    }
+}
+
+priv fn action_labels(base: [str], delta: LabelDelta) -> Vec<str> {
+    let next = label_difference(base, delta.removes)
+    for label in delta.adds {
+        if !next.contains(label) { next.push(label.clone()) }
+    }
+    next.sort()
+    next
+}
+
+priv fn set_labels(db: Database, id: str, labels: [str]) needs { Sqlite } fails { Error } {
+    run(db, "DELETE FROM message_labels WHERE message_id = ?", [.Text(id.clone())])?
+    for label in labels {
+        run(db, "INSERT OR IGNORE INTO message_labels(message_id, label_id) VALUES(?, ?)",
+            [.Text(id.clone()), .Text(label.clone())])?
+    }
+}
+
+priv fn active_messages(db: Database, id: str, latest_only: bool) -> Vec<str> needs { Sqlite } fails { Error } {
+    let sql = if latest_only {
+        "SELECT m.id FROM messages m WHERE m.thread_id = ? AND NOT EXISTS (
+            SELECT 1 FROM message_labels l WHERE l.message_id = m.id AND l.label_id IN ('TRASH','SPAM','DRAFT'))
+            ORDER BY m.internal_date DESC, m.seq DESC LIMIT 1"
+    } else { "SELECT id FROM messages WHERE thread_id = ? ORDER BY internal_date, seq" }
+    let stmt = prepare(db, sql)?
+    defer finish(stmt)
+    bind_text(stmt, 1, id)?
+    let ids = Vec.new<str>()
+    while step(stmt)? { ids.push(text(stmt, 0)?) }
+    ids
+}
+
+priv fn sender_name(address: str) -> str {
+    let lt = address.find("<") ?? address.len()
+    if lt == address.len() { return address.trim().clone() }
+    let name = address[..lt].trim()
+    if name.is_empty() {
+        let tail = address[(lt + 1)..]
+        let end = tail.len()
+        while end > 0 && tail.byte(end - 1) == '>' { end -= 1 }
+        return tail[..end].trim().clone()
+    }
+    let start: u64 = 0
+    let end = name.len()
+    while start < end && name.byte(start) == '"' { start += 1 }
+    while end > start && name.byte(end - 1) == '"' { end -= 1 }
+    name[start..end].clone()
+}
+
+priv struct ThreadPart {
+    priv subject: str
+    priv snippet: str
+    priv date: i64
+    priv sender: str
+    priv unread: bool
+    priv hidden: bool
+}
+
+priv fn thread_parts(db: Database, id: str) -> Vec<ThreadPart> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT subject, snippet, internal_date, from_addr,
+        EXISTS(SELECT 1 FROM message_labels l WHERE l.message_id = m.id AND l.label_id = 'UNREAD'),
+        EXISTS(SELECT 1 FROM message_labels l WHERE l.message_id = m.id AND l.label_id IN ('TRASH','SPAM'))
+        FROM messages m WHERE m.thread_id = ? ORDER BY internal_date, seq")?
+    defer finish(stmt)
+    bind_text(stmt, 1, id)?
+    let rows = Vec.new<ThreadPart>()
+    while step(stmt)? {
+        rows.push(ThreadPart {
+            subject: text(stmt, 0)?
+            snippet: text(stmt, 1)?
+            date: Sqlite.column_int(stmt, 2)
+            sender: sender_name(text(stmt, 3)?)
+            unread: Sqlite.column_int(stmt, 4) != 0
+            hidden: Sqlite.column_int(stmt, 5) != 0
+        })
+    }
+    rows
+}
+
+priv fn refresh_thread(db: Database, thread_id: str) needs { Sqlite } fails { Error } {
+    run(db, "DELETE FROM thread_labels WHERE thread_id = ?", [.Text(thread_id.clone())])?
+    let rows = thread_parts(db, thread_id)?
+    if rows.is_empty() {
+        run(db, "DELETE FROM threads WHERE id = ?", [.Text(thread_id.clone())])?
+        return
+    }
+    let has_visible = false
+    for row in rows {
+        if !row.hidden { has_visible = true }
+    }
+    let senders = Vec.new<str>()
+    let date: i64 = 0
+    let unread: i64 = 0
+    let snippet = ""
+    for row in rows {
+        if has_visible && row.hidden { continue }
+        if !row.sender.is_empty() && !senders.contains(row.sender) { senders.push(row.sender.clone()) }
+        if row.unread { unread += 1 }
+        date = row.date
+        snippet = row.snippet.clone()
+    }
+    run(db, "INSERT INTO threads(id, subject, snippet, senders, last_date, message_count, unread_count)
+        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(id) DO UPDATE SET subject = excluded.subject,
+        snippet = excluded.snippet, senders = excluded.senders, last_date = excluded.last_date,
+        message_count = excluded.message_count, unread_count = excluded.unread_count",
+        [.Text(thread_id.clone()), .Text(rows[0].subject.clone()), .Text(snippet), .Text(std.text.join(senders, ", ")),
+            .Int(date), .Int(rows.len().to_i64()), .Int(unread)])?
+    run(db, "INSERT INTO thread_labels(label_id, thread_id, last_date)
+        SELECT l.label_id, ?1, CASE WHEN l.label_id IN ('TRASH','SPAM') THEN MAX(m.internal_date) ELSE ?2 END
+        FROM message_labels l JOIN messages m ON m.id = l.message_id WHERE m.thread_id = ?1 GROUP BY l.label_id",
+        [.Text(thread_id.clone()), .Int(date)])?
+}
+
+priv fn next_group(db: Database) -> i64 needs { Sqlite } fails { Error } {
+    scalar(db, "SELECT MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM sync_state WHERE key = 'op_group'), 0),
+        COALESCE((SELECT MAX(group_id) FROM pending_ops), 0)) + 1", [])?
+}
+
+priv fn update_group(db: Database, group: i64) needs { Sqlite } fails { Error } {
+    run(db, "INSERT INTO sync_state(key, value) VALUES('op_group', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value", [.Text("$group")])?
+}
+
+priv fn expire_undo(db: Database, now: i64) needs { Sqlite } fails { Error } {
+    run(db, "DELETE FROM undo_log WHERE at_ms < ?", [.Int(now - 60000)])?
+}
+
+pub fn pending_count(db: Database) -> u64 needs { Sqlite } fails { Error } {
+    scalar(db, "SELECT COUNT(*) FROM pending_ops", [])?.to_u64()
+}
+
+priv fn thread_action_kinds(db: Database, kind: str, thread_id: str) -> Vec<str> needs { Sqlite } fails { Error } {
+    if kind == "move_to_label" { return ["add_label", "archive"] }
+    if kind == "toggle_read" {
+        let unread = scalar(db, "SELECT COALESCE((SELECT unread_count FROM threads WHERE id = ?), 0)", [.Text(thread_id.clone())])?
+        return [if unread > 0 { "read" } else { "unread" }]
+    }
+    if kind == "toggle_star" || kind == "toggle_spam" {
+        let label = if kind == "toggle_star" { "STARRED" } else { "SPAM" }
+        let present = scalar(db, "SELECT EXISTS(SELECT 1 FROM thread_labels WHERE thread_id = ? AND label_id = ?)",
+            [.Text(thread_id.clone()), .Text(label)])? != 0
+        if kind == "toggle_star" { return [if present { "unstar" } else { "star" }] }
+        return [if present { "not_spam" } else { "spam" }]
+    }
+    [kind.clone()]
+}
+
+priv fn apply_thread_action(db: Database, kind: str, thread_id: str, label: Option<str>, group: i64) -> bool needs { Sqlite } fails { Error } {
+    let latest = kind == "star" || kind == "unread"
+    let delta = op_delta(kind, label)?
+    let ids = active_messages(db, thread_id, latest)?
+    if ids.is_empty() { return false }
+    let effects = Vec.new<UndoMessage>()
+    let messages = Vec.new<PendingMessage>()
+    for id in ids {
+        let base = message_labels(db, id)?
+        let next = action_labels(base, delta)
+        let added = label_difference(next, base)
+        let removed = label_difference(base, next)
+        if !added.is_empty() || !removed.is_empty() {
+            set_labels(db, id, next)?
+            effects.push(UndoMessage { id: id.clone(), added, removed })
+        }
+        messages.push(PendingMessage { id: id.clone(), base })
+    }
+    let target = if latest { Param.Text(ids[0].clone()) } else { Param.Null }
+    let label_param = if kind == "add_label" || kind == "remove_label" { optional_param(label) } else { Param.Null }
+    run(db, "INSERT INTO pending_ops(kind, group_id, thread_id, target_id, label, messages) VALUES(?, ?, ?, ?, ?, ?)",
+        [.Text(kind.clone()), .Int(group), .Text(thread_id.clone()), target, label_param, .Text(std.json.encode(messages))])?
+    if !effects.is_empty() {
+        run(db, "INSERT INTO undo_effects(group_id, op_id, thread_id, messages) VALUES(?, ?, ?, ?)",
+            [.Int(group), .Int(Sqlite.last_insert_id(db.raw)), .Text(thread_id.clone()), .Text(std.json.encode(effects))])?
+    }
+    true
+}
+
+pub fn apply_action(db: Database, kind: str, thread_ids: [str], label: Option<str>, now_ms: i64) -> ApplyResult needs { Sqlite } fails { Error } {
+    if kind != "move_to_label" && kind != "toggle_star" && kind != "toggle_read" && kind != "toggle_spam" {
+        let _ = op_delta(kind, label)?
+    }
+    if kind == "add_label" || kind == "remove_label" || kind == "move_to_label" {
+        let .Some(value) = label else { fail Error.InvalidAction }
+        if value == "SENT" || value == "DRAFT" || value == "CHAT" || value.starts_with("CATEGORY_") || value.is_empty() {
+            fail Error.InvalidAction
+        }
+        if scalar(db, "SELECT EXISTS(SELECT 1 FROM labels) AND NOT EXISTS(SELECT 1 FROM labels WHERE id = ?)",
+            [.Text(value.clone())])? != 0 { fail Error.InvalidAction }
+    }
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    expire_undo(db, now_ms)?
+    let group = next_group(db)?
+    run(db, "INSERT INTO undo_log(group_id, at_ms) VALUES(?, ?)", [.Int(group), .Int(now_ms)])?
+    let touched = Vec.new<str>()
+    for thread_id in thread_ids {
+        if touched.contains(thread_id) { continue }
+        let kinds = thread_action_kinds(db, kind, thread_id)?
+        let modified = false
+        for action in kinds {
+            if apply_thread_action(db, action, thread_id, label, group)? { modified = true }
+        }
+        if !modified { continue }
+        if kind == "read" {
+            run(db, "DELETE FROM thread_labels WHERE label_id = 'UNREAD' AND thread_id = ?", [.Text(thread_id.clone())])?
+            run(db, "UPDATE threads SET unread_count = 0 WHERE id = ?", [.Text(thread_id.clone())])?
+        } else { refresh_thread(db, thread_id)? }
+        touched.push(thread_id.clone())
+    }
+    update_group(db, group)?
+    let pending = pending_count(db)?
+    execute(db, "COMMIT")?
+    touched.sort()
+    ApplyResult { group, touched, pending }
+}
+
+priv const PENDING_COLUMNS: str = "id, group_id, kind, thread_id, target_id, label, messages, adds, removes, attempts"
+priv const QUEUE_HEAD: str = "p.state = 'queued' AND NOT EXISTS(SELECT 1 FROM pending_ops q
+    WHERE q.thread_id = p.thread_id AND q.id < p.id AND q.state IN ('queued', 'in_flight'))"
+
+priv fn pending_row(stmt: Statement) -> PendingOp needs { Sqlite } fails { Error } {
+    PendingOp {
+        id: Sqlite.column_int(stmt, 0)
+        group: Sqlite.column_int(stmt, 1)
+        kind: text(stmt, 2)?
+        thread_id: text(stmt, 3)?
+        target: optional_text(stmt, 4)?
+        label: optional_text(stmt, 5)?
+        messages: decode_json<Vec<PendingMessage>>(text(stmt, 6)?)?
+        adds: decode_json<Vec<str>>(text(stmt, 7)?)?
+        removes: decode_json<Vec<str>>(text(stmt, 8)?)?
+        attempts: Sqlite.column_int(stmt, 9).to_u64()
+    }
+}
+
+priv fn pending_for_thread(db: Database, id: str, reverse: bool) -> Vec<PendingOp> needs { Sqlite } fails { Error } {
+    let order = if reverse { "DESC" } else { "ASC" }
+    let stmt = prepare(db, "SELECT $PENDING_COLUMNS FROM pending_ops WHERE thread_id = ? AND state != 'confirmed' ORDER BY id $order")?
+    defer finish(stmt)
+    bind_text(stmt, 1, id)?
+    let rows = Vec.new<PendingOp>()
+    while step(stmt)? { rows.push(pending_row(stmt)?) }
+    rows
+}
+
+priv fn message_exists(db: Database, id: str) -> bool needs { Sqlite } fails { Error } {
+    scalar(db, "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?)", [.Text(id.clone())])? != 0
+}
+
+priv fn unwind_actions(db: Database, id: str) needs { Sqlite } fails { Error } {
+    for op in pending_for_thread(db, id, true)? {
+        for m in op.messages {
+            if message_exists(db, m.id)? { set_labels(db, m.id, m.base)? }
+        }
+    }
+}
+
+priv fn reapply_actions(db: Database, id: str) needs { Sqlite } fails { Error } {
+    for op in pending_for_thread(db, id, false)? {
+        let delta = if op.kind == "modify_messages" { LabelDelta { adds: op.adds.clone(), removes: op.removes.clone() } }
+            else { op_delta(op.kind, op.label)? }
+        let updated = Vec.new<PendingMessage>()
+        for m in op.messages {
+            if message_exists(db, m.id)? {
+                let base = message_labels(db, m.id)?
+                let next = action_labels(base, delta)
+                if next != base { set_labels(db, m.id, next)? }
+                updated.push(PendingMessage { id: m.id.clone(), base })
+            } else { updated.push(m.clone()) }
+        }
+        run(db, "UPDATE pending_ops SET messages = ? WHERE id = ?", [.Text(std.json.encode(updated)), .Int(op.id)])?
+    }
+    refresh_thread(db, id)?
+}
+
+priv fn undo_effects(db: Database, group: i64) -> Vec<UndoEffect> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT e.thread_id, e.op_id, p.state, e.messages FROM undo_effects e
+        LEFT JOIN pending_ops p ON p.group_id = e.group_id AND p.id = e.op_id WHERE e.group_id = ? ORDER BY e.op_id DESC")?
+    defer finish(stmt)
+    check(Sqlite.bind_int(stmt, 1, group))?
+    let rows = Vec.new<UndoEffect>()
+    while step(stmt)? {
+        rows.push(UndoEffect {
+            thread_id: text(stmt, 0)?
+            op_id: Sqlite.column_int(stmt, 1)
+            state: optional_text(stmt, 2)?
+            messages: decode_json<Vec<UndoMessage>>(text(stmt, 3)?)?
+        })
+    }
+    rows
+}
+
+priv fn enqueue_inverse(db: Database, effect: UndoEffect, group: i64) needs { Sqlite } fails { Error } {
+    if effect.state == .Some("queued") { return }
+    let undo_of = if effect.state == .Some("in_flight") { Param.Int(effect.op_id) } else { Param.Null }
+    for m in effect.messages {
+        if !message_exists(db, m.id)? { continue }
+        let base = message_labels(db, m.id)?
+        let next = action_labels(base, LabelDelta { adds: m.removed.clone(), removes: m.added.clone() })
+        if next != base { set_labels(db, m.id, next)? }
+        let restored: Vec<PendingMessage> = [PendingMessage { id: m.id.clone(), base }]
+        run(db, "INSERT INTO pending_ops(kind, group_id, thread_id, messages, adds, removes, undo_of)
+            VALUES('modify_messages', ?, ?, ?, ?, ?, ?)", [.Int(group), .Text(effect.thread_id.clone()),
+                .Text(std.json.encode(restored)), .Text(std.json.encode(m.removed)), .Text(std.json.encode(m.added)), undo_of.clone()])?
+    }
+}
+
+pub fn undo_action(db: Database, group: i64, now_ms: i64) -> ApplyResult needs { Sqlite } fails { Error } {
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    expire_undo(db, now_ms)?
+    let inverse_group = next_group(db)?
+    let effects = undo_effects(db, group)?
+    let touched = Vec.new<str>()
+    if !effects.is_empty() {
+        let query = prepare(db, "SELECT DISTINCT thread_id FROM pending_ops WHERE group_id = ? AND state = 'queued'")?
+        defer finish(query)
+        check(Sqlite.bind_int(query, 1, group))?
+        while step(query)? { touched.push(text(query, 0)?) }
+        for effect in effects {
+            if !touched.contains(effect.thread_id) { touched.push(effect.thread_id.clone()) }
+        }
+        for id in touched { unwind_actions(db, id)? }
+        run(db, "DELETE FROM pending_ops WHERE group_id = ? AND state = 'queued'", [.Int(group)])?
+        for id in touched { reapply_actions(db, id)? }
+        for effect in effects { enqueue_inverse(db, effect, inverse_group)? }
+        for id in touched { refresh_thread(db, id)? }
+    }
+    run(db, "DELETE FROM undo_log WHERE group_id = ?", [.Int(group)])?
+    update_group(db, inverse_group)?
+    let pending = pending_count(db)?
+    execute(db, "COMMIT")?
+    touched.sort()
+    ApplyResult { group: inverse_group, touched, pending }
+}
+
+pub fn next_pending(db: Database, now_ms: i64) -> Option<PendingOp> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT $PENDING_COLUMNS FROM pending_ops p WHERE $QUEUE_HEAD AND p.next_attempt_at <= ?
+        ORDER BY p.next_attempt_at, p.id LIMIT 1")?
+    defer finish(stmt)
+    check(Sqlite.bind_int(stmt, 1, now_ms))?
+    if step(stmt)? { .Some(pending_row(stmt)?) } else { .None }
+}
+
+pub fn mark_in_flight(db: Database, id: i64) -> bool needs { Sqlite } fails { Error } {
+    run(db, "UPDATE pending_ops SET state = 'in_flight' WHERE id = ? AND state = 'queued'", [.Int(id)])?
+    Sqlite.changes(db.raw) == 1
+}
+
+pub fn retry_op(db: Database, id: i64, due: i64) needs { Sqlite } fails { Error } {
+    run(db, "UPDATE pending_ops SET state = 'queued', next_attempt_at = ?, attempts = attempts + 1 WHERE id = ? AND state = 'in_flight'",
+        [.Int(due), .Int(id)])?
+}
+
+pub fn recover_ops(db: Database) needs { Sqlite } fails { Error } {
+    execute(db, "UPDATE pending_ops SET state = 'queued' WHERE state = 'in_flight'")?
+}
+
+priv fn moot_op(db: Database, op: PendingOp) needs { Sqlite } fails { Error } {
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    run(db, "UPDATE pending_ops SET state = 'confirmed' WHERE id = ?", [.Int(op.id)])?
+    unwind_actions(db, op.thread_id)?
+    run(db, "DELETE FROM undo_effects WHERE group_id = ? AND op_id = ?", [.Int(op.group), .Int(op.id)])?
+    run(db, "DELETE FROM pending_ops WHERE id = ?1 OR undo_of = ?1", [.Int(op.id)])?
+    reapply_actions(db, op.thread_id)?
+    execute(db, "COMMIT")?
+}
+
+pub fn fail_op(db: Database, op: PendingOp) needs { Sqlite } fails { Error } {
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    unwind_actions(db, op.thread_id)?
+    run(db, "DELETE FROM undo_effects WHERE group_id = ? AND op_id = ?", [.Int(op.group), .Int(op.id)])?
+    run(db, "DELETE FROM pending_ops WHERE id = ?1 OR undo_of = ?1", [.Int(op.id)])?
+    reapply_actions(db, op.thread_id)?
+    execute(db, "COMMIT")?
+}
+
+pub struct MessageLabels {
+    pub id: str
+    pub labels: Vec<str>
+}
+
+pub fn confirm_op(db: Database, op: PendingOp, labels: [MessageLabels], history_id: Option<str>) needs { Sqlite } fails { Error } {
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    let history: Param = if history_id is .Some(value) {
+        let parsed: Option<i64> = try std.num.parse_i64(value)
+        match parsed {
+            .Some(id) => .Int(id)
+            .None => .Null
+        }
+    } else { .Null }
+    run(db, "UPDATE pending_ops SET state = 'confirmed', confirm_history_id = ? WHERE id = ?", [history, .Int(op.id)])?
+    run(db, "UPDATE pending_ops SET undo_of = NULL WHERE undo_of = ?", [.Int(op.id)])?
+    unwind_actions(db, op.thread_id)?
+    for row in labels {
+        if message_exists(db, row.id)? { set_labels(db, row.id, row.labels)? }
+    }
+    reapply_actions(db, op.thread_id)?
+    if history_id.is_some() && (op.kind == "trash" || op.kind == "untrash" || op.kind == "spam" || op.kind == "not_spam") {
+        run(db, "UPDATE threads SET history_id = ? WHERE id = ?", [optional_param(history_id), .Text(op.thread_id.clone())])?
+    }
+    execute(db, "COMMIT")?
+}
+
+priv fn confirm_checkpoint(db: Database, history_id: i64, now_ms: i64) -> u64 needs { Sqlite } fails { Error } {
+    expire_undo(db, now_ms)?
+    run(db, "UPDATE pending_ops SET confirm_history_id = ? WHERE state = 'confirmed' AND confirm_history_id IS NULL", [.Int(history_id)])?
+    run(db, "DELETE FROM pending_ops WHERE state = 'confirmed' AND confirm_history_id <= ?", [.Int(history_id)])?
+    Sqlite.changes(db.raw).to_u64()
+}
+
+pub fn confirm_sync(db: Database, history_id: i64, now_ms: i64) -> u64 needs { Sqlite } fails { Error } {
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    let dropped = confirm_checkpoint(db, history_id, now_ms)?
+    execute(db, "COMMIT")?
+    dropped
+}

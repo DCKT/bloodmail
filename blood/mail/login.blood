@@ -1,0 +1,79 @@
+namespace mail
+
+pub extern service LoginPlatform {
+    fn random(mut out: [u8]) -> i32 = "rmail_login_random"
+    fn sha256(bytes: [u8], mut out: [u8]) = "rmail_login_sha256"
+    fn listener(mut port: u16) -> i32 = "rmail_login_listener"
+    fn close_listener(fd: i32) = "rmail_login_close"
+    fn open_authorization(url: [u8]) -> bool = "rmail_login_browser"
+    fn callback(fd: i32, state: [u8]) -> u64 = "rmail_login_callback"
+}
+
+priv fn random_oauth_value() -> str needs { LoginPlatform } fails { NetworkError } {
+    let bytes = Vec.filled<u8>(32, 0)
+    if LoginPlatform.random(mut bytes.items.slice_mut(0, 32)) != 0 { fail NetworkError.Transport }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+pub fn login(path: str) -> str needs { LoginPlatform, Network, Sqlite, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { NetworkError, Error } {
+    authorize(path, false)?
+}
+
+pub fn login_additional(primary: str) -> str needs { LoginPlatform, Network, Sqlite, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { NetworkError, Error } {
+    authorize(primary, true)?
+}
+
+priv fn additional_path(primary: str, email: str) -> str needs { LoginPlatform, Sqlite, std.sys.Fs } fails { Error, NetworkError } {
+    let db = open(primary)?
+    defer close(move db)
+    let .Some(owner) = account(db)? else { fail NetworkError.MissingAccount }
+    if std.text.eq_ignore_ascii_case(owner, email) { fail NetworkError.AccountMismatch }
+    let directory = "$primary.accounts"
+    std.sys.Fs.make_dir_all(directory) ?? fail Error.InvalidPath
+    let digest = Vec.filled<u8>(32, 0)
+    LoginPlatform.sha256(std.text.lower(email), mut digest.items.slice_mut(0, 32))
+    "$directory/${std.enc.hex_str(digest)}.db"
+}
+
+priv fn authorize(primary: str, additional: bool) -> str needs { LoginPlatform, Network, Sqlite, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { NetworkError, Error } {
+    if offline() { fail NetworkError.Offline }
+    let client = load_client()?
+    let port: u16 = 0
+    let listener = LoginPlatform.listener(mut port)
+    if listener < 0 { fail NetworkError.Transport }
+    defer LoginPlatform.close_listener(listener)
+    let verifier = random_oauth_value()?
+    let state = random_oauth_value()?
+    let digest = Vec.filled<u8>(32, 0)
+    LoginPlatform.sha256(verifier, mut digest.items.slice_mut(0, 32))
+    let challenge = std.enc.base64_str(digest, .UrlNoPad)
+    let redirect = "http://127.0.0.1:$port"
+    let uri = client.auth_uri
+    let authorization = "$uri?client_id=${url_component(client.client_id)}&redirect_uri=${url_component(redirect)}&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.modify&code_challenge=$challenge&code_challenge_method=S256&state=$state&access_type=offline&prompt=consent"
+    if !LoginPlatform.open_authorization(authorization) { fail NetworkError.Transport }
+    let code = read_response(LoginPlatform.callback(listener, state))?
+    let grant = "grant_type=authorization_code&code=${url_component(code)}&redirect_uri=${url_component(redirect)}&code_verifier=$verifier"
+    let credentials = exchange_token(client, grant)?
+    let .Some(refresh) = credentials.refresh_token else { fail NetworkError.MalformedResponse }
+    let profile = gmail_get<GmailProfile>(credentials.access_token, "profile", [])?
+    let path = if additional { additional_path(primary, profile.emailAddress)? } else { primary.clone() }
+    let lock = lock_worker(path)?
+    defer unlock_worker(move lock)
+    let db = sync_writer(path)?
+    defer close(move db)
+    owned_cache(db, profile.emailAddress)?
+    let owner = account(db)? ?? profile.emailAddress.clone()
+    if Network.store_token(owner, refresh) != 0 { fail NetworkError.Keychain }
+    set_state(db, "account", owner)?
+    if additional { path } else { owner }
+}
+
+pub fn logout(path: str) needs { Network, Sqlite, std.sys.Env } fails { NetworkError, Error } {
+    if offline() { fail NetworkError.Offline }
+    let lock = lock_worker(path)?
+    defer unlock_worker(move lock)
+    let db = open(path)?
+    defer close(move db)
+    let .Some(owner) = account(db)? else { fail NetworkError.MissingAccount }
+    if Network.remove_token(owner) != 0 { fail NetworkError.Keychain }
+}

@@ -1,0 +1,154 @@
+namespace mail
+
+priv fn add_mailbox(mut output: Vec<Mailbox>, value: str) {
+    let candidate = value.trim()
+    let open = candidate.find("<") ?? candidate.len()
+    let name: Option<str> = .None
+    let address = candidate.clone()
+    if open < candidate.len() && candidate.ends_with(">") {
+        let label = candidate[..open].trim()
+        if label.len() >= 2 && label.starts_with("\"") && label.ends_with("\"") {
+            name = .Some(label[1..label.len() - 1].clone().replace("\\\"", "\"").replace("\\\\", "\\"))
+        } else if !label.is_empty() { name = .Some(label.clone()) }
+        address = candidate[open + 1..candidate.len() - 1].trim().clone()
+    }
+    if address.contains("@") { output.push(Mailbox { name, address }) }
+}
+
+priv fn parse_remote_mailboxes(value: str) -> Vec<Mailbox> {
+    let output = Vec.new<Mailbox>()
+    let quoted = false
+    let escaped = false
+    let angle = false
+    let start: u64 = 0
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if escaped { escaped = false
+            continue }
+        if quoted && byte == 92 { escaped = true
+            continue }
+        if byte == 34 { quoted = !quoted
+            continue }
+        if quoted { continue }
+        if byte == 60 { angle = true }
+        if byte == 62 { angle = false }
+        if !angle && (byte == 44 || byte == 59 || byte == 58) {
+            add_mailbox(mut output, value[start..i])
+            start = i + 1
+        }
+    }
+    add_mailbox(mut output, value[start..value.len()])
+    output
+}
+
+priv struct FormatTag { open: str, close: str, style: TextStyle }
+
+priv fn recover_formatting(body: str, html: str) -> Vec<FormatRange> {
+    let tags: Vec<FormatTag> = [
+        FormatTag { open: "<strong>", close: "</strong>", style: .Bold },
+        FormatTag { open: "<em>", close: "</em>", style: .Italic },
+        FormatTag { open: "<u>", close: "</u>", style: .Underline },
+    ]
+    let wrapper = "<div style=\"white-space:pre-wrap\">"
+    let tail = "</div>"
+    let value = html.trim()
+    if !value.starts_with(wrapper) || !value.ends_with(tail) { return [] }
+    let rest = value[wrapper.len()..value.len() - tail.len()]
+    let pos: u64 = 0
+    let at: u64 = 0
+    let active: Vec<Option<u64>> = [.None, .None, .None]
+    let previous: Vec<Option<u64>> = [.None, .None, .None]
+    let ranges = Vec.new<FormatRange>()
+    while at < rest.len() {
+        let markup = rest[at..rest.len()]
+        let consumed = for index in 0..tags.len() {
+            let tag = tags[index]
+            if markup.starts_with(tag.open) {
+                if active[index].is_some() { return [] }
+                let _ = active.replace(index, .Some(pos)) ?? .None
+                at += tag.open.len()
+                break true
+            }
+            if markup.starts_with(tag.close) {
+                let .Some(start) = active[index] else { return [] }
+                if start == pos { return [] }
+                let _ = active.replace(index, .None) ?? .None
+                if previous[index] is .Some(i) && ranges[i].end == start {
+                    ranges[i].end = pos
+                } else {
+                    let _ = previous.replace(index, .Some(ranges.len())) ?? .None
+                    ranges.push(FormatRange { start, end: pos, style: tag.style })
+                }
+                at += tag.close.len()
+                break true
+            }
+        } else { false }
+        if consumed { continue }
+        if pos >= body.len() { return [] }
+        let ch = std.text.decode_char(body, pos)
+        let expected = match ch.c {
+            38 => "&amp;"
+            60 => "&lt;"
+            62 => "&gt;"
+            34 => "&quot;"
+            39 => "&#39;"
+            10 => "<br>"
+            _ => body[pos..pos + ch.len].clone()
+        }
+        if !markup.starts_with(expected) { return [] }
+        pos += ch.len
+        at += expected.len()
+    }
+    if pos != body.len() || active[0].is_some() || active[1].is_some() || active[2].is_some() { return [] }
+    ranges
+}
+
+priv fn imported_name(original: str) -> str {
+    let safe = std.bytes.Bytes.new()
+    for c in original.chars() {
+        let clean: u32 = if c == 47 || c == 92 || c == 58 || c < 32 || (c >= 127 && c <= 159) ||
+            c == 8232 || c == 8233 || (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297) || c == 8206 || c == 8207 {
+            95
+        } else { c }
+        let _ = safe.push_scalar(clean)
+    }
+    let candidate = safe.to_str() ?? ""
+    let name = candidate.trim()
+    let start: u64 = 0
+    let stop = name.len()
+    while start < stop && name.byte(start) == 46 { start += 1 }
+    while stop > start && name.byte(stop - 1) == 46 { stop -= 1 }
+    let trimmed = name[start..stop].trim()
+    if trimmed.is_empty() || trimmed == "(unnamed)" { "attachment" } else { trimmed.clone() }
+}
+
+priv fn import_draft(raw: [u8], id: str, thread: str, updated_at: i64) -> Draft fails { Error } {
+    let parsed = parse_received(raw)
+    if !parsed.complete { fail Error.InvalidData }
+    let body = parsed.text ?? ""
+    let markers = recover_formatting(body, parsed.html ?? "")
+    let files = Vec.new<Attachment>()
+    let total: u64 = 0
+    for file in parsed.attachments {
+        if !file.decoded { fail Error.InvalidData }
+        total += file.bytes.len()
+        if total > MAX_ATTACHMENT_BYTES || files.len() == 100 { fail Error.InvalidData }
+        let name = imported_name(file.name)
+        if name.len() > 255 { fail Error.InvalidData }
+        files.push(Attachment { name, bytes: std.enc.base64_str(file.bytes, .Standard) })
+    }
+    Draft {
+        id: id.clone()
+        to: parse_remote_mailboxes(parsed.to)
+        cc: parse_remote_mailboxes(parsed.cc)
+        bcc: parse_remote_mailboxes(parsed.bcc)
+        subject: parsed.subject.clone()
+        body: body.clone()
+        formatting: markers
+        attachments: files
+        updated_at
+        in_reply_to: if parsed.in_reply_to.is_empty() { .None } else { .Some(parsed.in_reply_to.clone()) }
+        references: parsed.references.clone()
+        thread_id: .Some(thread.clone())
+    }
+}

@@ -1,0 +1,66 @@
+namespace mail
+
+test "cache refresh persists raw body and search index and keeps optimistic edits" {
+    provide { Sqlite } {
+        let db = open_flags(":memory:", 6, 0)?
+        defer close(move db)
+        migrate(db)?
+        let fixture = GmailThread { id: "t", historyId: .Some("20"), messages: [
+            GmailMessage { id: "m", threadId: "t", internalDate: .Some("50000"), labelIds: ["INBOX", "UNREAD"],
+                payload: .Some(GmailPayload { headers: [GmailHeader { name: "Subject", value: "Sample subject" }] }) }
+        ] }
+        store_thread(db, "t", .Some(fixture.clone()))?
+        assert count(db, "INBOX")? == 1
+        let _ = apply_action(db, "read", ["t"], .None, 2000)?
+        assert unread_count(db, "INBOX")? == 0
+        store_thread(db, "t", .Some(fixture.clone()))?
+        assert unread_count(db, "INBOX")? == 0
+        let raw: [u8] = "Content-Type: text/plain\r\n\r\nharmony"
+        put_body(db, "m", raw, parse_received(raw))?
+        assert raw_message(db, "m")? == .Some(raw.to_vec())
+        assert search(db, "harmony", 5)?.len() == 1
+        let related = "Content-Type: multipart/related; boundary=B\n\n--B\nContent-Type: text/html\n\n<img src='cid:logo%40example.test'><img src='cid:prefix-extra'>\n--B\nContent-Type: image/png; name=inline.png\nContent-ID: <logo@example.test>\n\nimage\n--B\nContent-Type: image/png; name=visible.png\nContent-ID: <prefix>\n\nfile\n--B--\n"
+        let parsed = parse_received(related)
+        assert !body_pending(db, "m")?
+        put_body(db, "m", related, parsed)?
+        assert raw_message(db, "m")? == .Some(raw.to_vec())
+        run(db, "UPDATE messages SET body_state = 0 WHERE id = 'm'", [])?
+        put_body(db, "m", related, parsed)?
+        assert parsed.visible_attachments() == [1]
+        assert thread(db, "t")?[0].attachment_names == ["visible.png"]
+        save_checkpoint(db, "20", 5000, 0)?
+        assert state_value(db, "history_id")? == .Some("20")
+        assert pending_count(db)? == 1
+        store_thread(db, "t", .None)?
+        assert search(db, "harmony", 5)?.is_empty()
+    }
+}
+
+test "arrival count ignores historical, deleted and sent messages and repeated checkpoints" {
+    provide { Sqlite } {
+        let db = open_flags(":memory:", 6, 0)?
+        defer close(move db)
+        migrate(db)?
+        let fixture = GmailThread { id: "t", messages: [
+            GmailMessage { id: "new", threadId: "t", internalDate: .Some("5000"), labelIds: ["INBOX", "UNREAD"] },
+            GmailMessage { id: "sent", threadId: "t", internalDate: .Some("5000"), labelIds: ["INBOX", "UNREAD", "SENT"] },
+            GmailMessage { id: "gone", threadId: "t", internalDate: .Some("5000"), labelIds: ["INBOX", "UNREAD"] }
+        ] }
+        store_thread(db, "t", .Some(fixture))?
+        let events = Vec.new<GmailMessageEvent>()
+        for id in ["new", "new", "sent", "gone"] {
+            events.push(GmailMessageEvent { message: GmailMessageRef { id: id.clone(), threadId: "t" } })
+        }
+        let batch = GmailHistory { history: .Some("21"), records: [
+            GmailHistoryRecord { messagesAdded: events, messagesDeleted: [events[3].clone()] }
+        ] }
+        assert count_arrivals(db, batch, 5001)? == 0
+        let incoming = count_arrivals(db, batch, 5000)?
+        assert incoming == 1
+        save_checkpoint(db, "20", 5000, 0)?
+        assert arrivals(db)? == 0
+        save_checkpoint(db, "21", 5000, incoming)?
+        save_checkpoint(db, "21", 5000, incoming)?
+        assert arrivals(db)? == 1
+    }
+}

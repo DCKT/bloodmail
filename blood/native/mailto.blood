@@ -1,0 +1,67 @@
+namespace rune_mail.native
+
+priv fn mailto_field(raw: str, body: bool) -> Option<str> {
+    let value = ""
+    // URL form decoding treats + as space. Mailto keeps literal plus signs.
+    std.url.decode_component(raw.replace("+", "%2B"), mut value) catch { std.Malformed { .. } => return .None }
+    for char in value.chars() {
+        if char < 32 || (char >= 127 && char <= 159) {
+            if !body || (char != 9 && char != 10 && char != 13) { return .None }
+        }
+    }
+    .Some(value.replace("\r\n", "\n").replace("\r", "\n"))
+}
+
+priv fn mailto_addresses(raw: str) -> Option<str> {
+    let .Some(value) = mailto_field(raw, false) else { return .None }
+    .Some(rune_mail.compose.display_recipients(rune_mail.compose.parse_recipients(value)))
+}
+
+priv fn append_address(existing: str, next: str) -> str {
+    if existing.is_empty() { return next.clone() }
+    if next.is_empty() { return existing.clone() }
+    "$existing, $next"
+}
+
+priv fn parse_mailto(url: str) -> Option<rune_mail.compose.Draft> {
+    if url.len() < 7 || std.text.lower(url[0..url.floor_char_boundary(7)]) != "mailto:" { return .None }
+    let rest = url[7..url.len()]
+    if rest.starts_with("//") { return .None }
+    let end = rest.find("#") ?? rest.len()
+    let content = rest[0..end]
+    let split = content.find("?") ?? content.len()
+    let .Some(to) = mailto_addresses(content[0..split]) else { return .None }
+    let draft = rune_mail.compose.Draft { to }
+    if split == content.len() { return .Some(move draft) }
+    let pairs = content[split + 1..content.len()].clone().split("&")
+    for pair in pairs {
+        let equal = pair.find("=") ?? pair.len()
+        if equal == pair.len() { continue }
+        let .Some(key) = mailto_field(pair[0..equal], false) else { return .None }
+        let raw = pair[equal + 1..pair.len()]
+        match std.text.lower(key) {
+            "to" => { draft.to = append_address(draft.to, mailto_addresses(raw) ?? return .None) },
+            "cc" => { draft.cc = append_address(draft.cc, mailto_addresses(raw) ?? return .None) },
+            "bcc" => { draft.bcc = append_address(draft.bcc, mailto_addresses(raw) ?? return .None) },
+            "subject" => { draft.subject = mailto_field(raw, false) ?? return .None },
+            "body" => { draft.body = mailto_field(raw, true) ?? return .None },
+            _ => {},
+        }
+    }
+    .Some(move draft)
+}
+
+test "mailto preserves plus addressing and decodes recipient lists, subject and body" {
+    let url = "MAILTO:a+tag@example.invalid?to=b%40example.invalid&Bcc=c@example.invalid&subject=Caf%C3%A9%20%26%20tea&body=a%0D%0Ab&from=d@example.invalid#fragment"
+    let draft = parse_mailto(url) ?? rune_mail.compose.Draft {}
+    assert draft.to == "a+tag@example.invalid, b@example.invalid"
+    assert draft.bcc == "c@example.invalid"
+    assert draft.subject == "Café & tea"
+    assert draft.body == "a\nb"
+}
+
+test "mailto refuses invalid schemes and multiline headers" {
+    for url in ["https://example.invalid", "mailto://example.invalid", "mailto:a%0Ab", "mailto:?subject=a%0D%0Abcc:b", "mailto:?cc=%00", "mailto:?body=%FF"] {
+        assert parse_mailto(url).is_none()
+    }
+}

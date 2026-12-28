@@ -1,0 +1,85 @@
+namespace rune_mail.native
+
+priv fn received_message(db: mail.Database, id: str, headers_only: bool) -> mail.Received needs { mail.Sqlite } fails { mail.Error } {
+    let .Some(raw) = mail.raw_message(db, id)? else { return mail.Received {} }
+    if headers_only { mail.parse_received_headers(raw) } else { mail.parse_received(raw) }
+}
+
+priv fn reader_cids(db: mail.Database, messages: [mail.Message]) -> Map<str, Vec<rune_mail.html.Cid>> needs { mail.Sqlite } fails { mail.Error } {
+    let result: Map<str, Vec<rune_mail.html.Cid>> = Map.new()
+    for message in messages {
+        let .Some(html) = message.html else { continue }
+        if !rune_mail.html.references_cid(html) { continue }
+        let received = received_message(db, message.id, false)?
+        let cids: Vec<rune_mail.html.Cid> = []
+        for part in received.attachments {
+            if part.decoded && !part.content_id.is_empty() && part.bytes.len() <= 2097152 {
+                cids.push(rune_mail.html.Cid { id: part.content_id.clone(), bytes: part.bytes.clone() })
+            }
+        }
+        if !cids.is_empty() { result.insert(message.id.clone(), move cids) }
+    }
+    result
+}
+
+priv fn received_file(db: mail.Database, message: mail.Message, ordinal: u64) -> Option<mail.ReceivedAttachment> needs { mail.Sqlite } fails { mail.Error } {
+    let .Some(expected) = message.attachment_names.get_view(ordinal) else { return .None }
+    let received = received_message(db, message.id, false)?
+    let .Some(index) = received.visible_attachments().get_cloned(ordinal) else { return .None }
+    let part = received.attachments[index]
+    if !part.decoded || part.name != expected { return .None }
+    .Some(part.clone())
+}
+
+priv fn received_forward(received: mail.Received, expected: [str]) -> Vec<rune_mail.compose.Attachment> fails { rune_mail.compose.ComposeError } {
+    if received.attachment_names() != expected.to_vec() {
+        fail rune_mail.compose.ComposeError { message: "Original attachments unavailable" }
+    }
+    let drafts: Vec<rune_mail.compose.Attachment> = []
+    for index in received.visible_attachments() {
+        let part = received.attachments[index]
+        if !part.decoded { fail rune_mail.compose.ComposeError { message: "Malformed original attachment" } }
+        let filename = rune_mail.compose.attachment_name(part.name)?
+        drafts.push(rune_mail.compose.Attachment { filename: move filename, content_type: "application/octet-stream", bytes: part.bytes.clone() })
+    }
+    rune_mail.compose.check_attachments(drafts)?
+    drafts
+}
+
+priv fn hint_label(index: u64, total: u64) -> str {
+    let alphabet = "abcdefghijklmnopqrstuvwxyz"
+    let width: u64 = 1
+    let size: u64 = 26
+    while size < total {
+        size *= 26
+        width += 1
+    }
+    let label = ""
+    let value = index
+    for _ in 0..width {
+        let digit = value % 26
+        label = "${alphabet[digit..digit + 1]}$label"
+        value /= 26
+    }
+    label
+}
+
+priv fn attachment_action(mut app: App, action: str) -> Effect needs { mail.Sqlite, Platform } fails { mail.Error } {
+    if app.headless || app.state.overlay != .Attachments { return .None }
+    let parts = action.split("/")
+    if parts.len() != 4 || (parts[1] != "preview" && parts[1] != "save") { return .None }
+    let index = std.num.parse_u64(parts[2]) ?? return .None
+    let ordinal = std.num.parse_u64(parts[3]) ?? return .None
+    let .Some(message) = app.messages.get_view(index) else { return .None }
+    let db = mail.open(app.reader.path)?
+    defer mail.close(move db)
+    let .Some(file) = received_file(db, message, ordinal)? else {
+        app.state.notice = "Attachment is unavailable"
+        return .None
+    }
+    let name = rune_mail.compose.attachment_name(file.name) ?? "Attachment"
+    if Platform.received_file(std.bytes.of_str(name), file.bytes, parts[1] == "preview") != 0 {
+        app.state.notice = "Could not open attachment"
+    }
+    .None
+}

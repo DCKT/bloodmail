@@ -1,0 +1,95 @@
+namespace rune_mail.compose
+
+pub struct Original {
+    pub thread_id: str = ""
+    pub message_id: str = ""
+    pub internet_id: str = ""
+    pub references: Vec<str> = []
+    pub reply_to: str = ""
+    pub from: str = ""
+    pub to: str = ""
+    pub cc: str = ""
+    pub subject: str = ""
+    pub date: str = ""
+    pub text: str = ""
+    pub attachments: Vec<Attachment> = []
+}
+
+priv fn prefixed(subject: str, forward: bool) -> str {
+    let colon = subject.find(":") ?? subject.len()
+    if colon < subject.len() {
+        let prefix = std.text.lower(subject[0..colon].trim())
+        let existing: Vec<str> = if forward { ["fw", "fwd", "tr", "wg", "rv", "转发"] }
+            else { ["re", "aw", "sv", "antw", "rép", "答复", "回复"] }
+        if existing.contains(prefix) { return subject.clone() }
+    }
+    if forward { "Fwd: $subject" } else { "Re: $subject" }
+}
+
+priv fn unique_recipients(mut target: Vec<Address>, mut seen: Set<str>, values: str) {
+    for address in parse_recipients(values) {
+        if seen.insert(std.text.lower(address.address)) { target.push(address.clone()) }
+    }
+}
+
+priv fn quote_body(body: str) -> str {
+    if body.is_empty() { return "" }
+    let quoted = ""
+    let start: u64 = 0
+    while start < body.len() {
+        let newline = body.find_from("\n", start) ?? body.len()
+        let end = if newline > start && newline < body.len() && body.byte(newline - 1) == 13 {
+            newline - 1
+        } else { newline }
+        if start > 0 { quoted.push("\n") }
+        quoted.push("> ")
+        quoted.push(body[start..end])
+        start = newline + 1
+    }
+    quoted
+}
+
+pub fn Draft.reply(message: Original, own_addresses: [str], all: bool) -> Draft {
+    let seen: Set<str> = Set.new()
+    for own in own_addresses { seen.insert(std.text.lower(own.trim())) }
+    let to: Vec<Address> = []
+    let cc: Vec<Address> = []
+    let reply_to = if message.reply_to.is_empty() { message.from.clone() } else { message.reply_to.clone() }
+    unique_recipients(mut to, mut seen, reply_to)
+    if all || to.is_empty() { unique_recipients(mut to, mut seen, message.to) }
+    if all { unique_recipients(mut cc, mut seen, message.cc) }
+    let sender = message.from.clone()
+    if parse_recipients(message.from).get_view(0) is .Some(address) {
+        if address.name is .Some(name) { sender = name.clone() }
+        else { sender = address.address.clone() }
+    }
+    let references = message.references.clone()
+    if !message.internet_id.is_empty() && !references.contains(message.internet_id) {
+        references.push(message.internet_id.clone())
+    }
+    let quoted = quote_body(message.text)
+    Draft {
+        to: display_recipients(to),
+        cc: display_recipients(cc),
+        subject: prefixed(message.subject, false),
+        body: "\n\nOn ${message.date}, $sender wrote:\n$quoted",
+        kind: if all { .ReplyAll } else { .Reply },
+        source_thread: message.thread_id.clone(),
+        source_message: message.message_id.clone(),
+        thread_id: if message.thread_id.is_empty() { .None } else { .Some(message.thread_id.clone()) },
+        in_reply_to: message.internet_id.clone(),
+        references: move references,
+    }
+}
+
+pub fn Draft.forward(message: Original) -> Draft {
+    let cc = if message.cc.is_empty() { "" } else { "\nCc: ${message.cc}" }
+    Draft {
+        subject: prefixed(message.subject, true),
+        body: "\n\n---------- Forwarded message ---------\nFrom: ${message.from}\nDate: ${message.date}\nSubject: ${message.subject}\nTo: ${message.to}$cc\n\n${message.text}",
+        kind: .Forward,
+        source_thread: message.thread_id.clone(),
+        source_message: message.message_id.clone(),
+        attachments: message.attachments.clone(),
+    }
+}

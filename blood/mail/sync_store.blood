@@ -1,0 +1,158 @@
+namespace mail
+
+priv fn state_value(db: Database, key: str) -> Option<str> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT value FROM sync_state WHERE key = ?")?
+    defer finish(stmt)
+    bind_text(stmt, 1, key)?
+    if step(stmt)? { .Some(text(stmt, 0)?) } else { .None }
+}
+
+priv fn set_state(db: Database, key: str, value: str) needs { Sqlite } fails { Error } {
+    run(db, "INSERT INTO sync_state(key, value) VALUES (?1, ?2)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value", [.Text(key.clone()), .Text(value.clone())])?
+}
+
+priv fn thread_history_id(db: Database, id: str) -> Option<str> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT history_id FROM threads WHERE id = ?")?
+    defer finish(stmt)
+    bind_text(stmt, 1, id)?
+    if step(stmt)? { optional_text(stmt, 0)? } else { .None }
+}
+
+priv fn query_ids(db: Database, sql: str, params: [Param]) -> Vec<str> needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, sql)?
+    defer finish(stmt)
+    bind_params(stmt, params)?
+    let ids = Vec.new<str>()
+    while step(stmt)? { ids.push(text(stmt, 0)?) }
+    ids
+}
+
+priv fn delete_message(db: Database, id: str) needs { Sqlite } fails { Error } {
+    let params: Vec<Param> = [.Text(id.clone())]
+    run(db, "DELETE FROM fts WHERE rowid = (SELECT fts_key FROM messages WHERE id = ?)", params)?
+    run(db, "DELETE FROM message_labels WHERE message_id = ?", params)?
+    run(db, "DELETE FROM bodies WHERE message_id = ?", params)?
+    run(db, "DELETE FROM messages WHERE id = ?", params)?
+}
+
+priv fn reindex(db: Database, id: str) needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, "SELECT seq, internal_date, fts_key FROM messages WHERE id = ?")?
+    defer finish(stmt)
+    bind_text(stmt, 1, id)?
+    if !step(stmt)? { return }
+    let seq = Sqlite.column_int(stmt, 0)
+    let date = Sqlite.column_int(stmt, 1)
+    let old: Option<i64> = if Sqlite.column_type(stmt, 2) != 5 { .Some(Sqlite.column_int(stmt, 2)) } else { .None }
+    let base = std.num.clamp(date, 0, std.i64.MAX / 1024 - 8) * 1024
+    let key = base + (seq % 1024)
+    if old is .Some(value) {
+        run(db, "DELETE FROM fts WHERE rowid = ?", [.Int(value)])?
+        if value >= base && value < base + 2048 { key = value }
+    }
+    while scalar(db, "SELECT EXISTS(SELECT 1 FROM messages WHERE fts_key = ? AND seq != ?)", [.Int(key), .Int(seq)])? != 0 {
+        key += 1
+    }
+    run(db, "UPDATE messages SET fts_key = ? WHERE seq = ?", [.Int(key), .Int(seq)])?
+    run(db, "INSERT INTO fts(rowid, subject, sender, recipients, body)
+        SELECT ?2, m.subject, m.from_addr, m.to_addr || ' ' || m.cc_addr, COALESCE(b.text, '')
+        FROM messages m LEFT JOIN bodies b ON b.message_id = m.id WHERE m.id = ?1", [.Text(id.clone()), .Int(key)])?
+}
+
+priv fn upsert_message(db: Database, message: GmailMessage) needs { Sqlite } fails { Error } {
+    let date = std.num.parse_i64(message.internalDate ?? "") ?? 0
+    run(db, "INSERT INTO messages(id, thread_id, internal_date, snippet, subject, from_addr, to_addr, cc_addr, date_header)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET thread_id = excluded.thread_id,
+        internal_date = excluded.internal_date, snippet = excluded.snippet, subject = excluded.subject,
+        from_addr = excluded.from_addr, to_addr = excluded.to_addr, cc_addr = excluded.cc_addr, date_header = excluded.date_header",
+        [.Text(message.id.clone()), .Text(message.threadId.clone()), .Int(date), .Text(message.snippet.clone()),
+            .Text(header(message, "subject")), .Text(header(message, "from")), .Text(header(message, "to")),
+            .Text(header(message, "cc")), .Text(header(message, "date"))])?
+    set_labels(db, message.id, message.labelIds)?
+    reindex(db, message.id)?
+}
+
+priv fn store_thread(db: Database, id: str, remote: Option<GmailThread>) needs { Sqlite } fails { Error } {
+    let stmt_params: Vec<Param> = [.Text(id.clone())]
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    let existing = query_ids(db, "SELECT id FROM messages WHERE thread_id = ?", stmt_params)?
+    if remote is .Some(thread) {
+        let keep = Set.new<str>()
+        for message in thread.messages { let _ = keep.insert(message.id.clone()) }
+        for message in existing {
+            if !keep.contains(message) { delete_message(db, message)? }
+        }
+        for message in thread.messages { upsert_message(db, message)? }
+        reapply_actions(db, id)?
+        run(db, "UPDATE threads SET history_id = ?1 WHERE id = ?2", [optional_param(thread.historyId), .Text(id.clone())])?
+    } else {
+        for message in existing { delete_message(db, message)? }
+        run(db, "DELETE FROM undo_effects WHERE thread_id = ?", stmt_params)?
+        run(db, "DELETE FROM pending_ops WHERE thread_id = ?", stmt_params)?
+        refresh_thread(db, id)?
+    }
+    execute(db, "COMMIT")?
+}
+
+priv fn store_labels(db: Database, labels: [GmailLabel]) needs { Sqlite } fails { Error } {
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    for label in labels {
+        run(db, "INSERT INTO labels(id, name, kind) VALUES (?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind",
+            [.Text(label.id.clone()), .Text(label.name.clone()), .Text(label.r#type.clone())])?
+    }
+    execute(db, "COMMIT")?
+}
+
+priv fn owned_cache(db: Database, email: str) needs { Sqlite } fails { Error, NetworkError } {
+    if email.trim().is_empty() { fail NetworkError.MalformedResponse }
+    if account(db)? is .Some(owner) {
+        if !std.text.eq_ignore_ascii_case(owner, email) { fail NetworkError.AccountMismatch }
+        return
+    }
+    if scalar(db, "SELECT EXISTS(SELECT 1 FROM messages) OR EXISTS(SELECT 1 FROM threads)
+        OR EXISTS(SELECT 1 FROM labels) OR EXISTS(SELECT 1 FROM drafts) OR EXISTS(SELECT 1 FROM pending_ops)
+        OR EXISTS(SELECT 1 FROM sync_state WHERE key = 'history_id')", [])? != 0 {
+        fail NetworkError.AccountMismatch
+    }
+}
+
+pub fn arrivals(db: Database) -> u64 needs { Sqlite } fails { Error } {
+    let .Some(value) = state_value(db, "unread_arrivals")? else { return 0 }
+    std.num.parse_u64(value) ?? fail Error.InvalidData
+}
+
+priv fn count_arrivals(db: Database, batch: GmailHistory, since: i64) -> u64 needs { Sqlite } fails { Error } {
+    let added = Set.new<str>()
+    for record in batch.records {
+        for event in record.messagesAdded { let _ = added.insert(event.message.id.clone()) }
+        for event in record.messagesDeleted { let _ = added.remove(event.message.id) }
+    }
+    let total: u64 = 0
+    for id in added.items_view() {
+        if scalar(db, "SELECT EXISTS(SELECT 1 FROM messages m
+            JOIN message_labels inbox ON inbox.message_id = m.id AND inbox.label_id = 'INBOX'
+            JOIN message_labels unread ON unread.message_id = m.id AND unread.label_id = 'UNREAD'
+            WHERE m.id = ?1 AND m.internal_date >= ?2 AND NOT EXISTS (
+                SELECT 1 FROM message_labels WHERE message_id = m.id AND label_id IN ('DRAFT','SENT','SPAM','TRASH')))",
+            [.Text(id.clone()), .Int(since)])? != 0 { total += 1 }
+    }
+    total
+}
+
+priv fn save_checkpoint(db: Database, history: str, now_ms: i64, incoming: u64) needs { Sqlite } fails { Error, NetworkError } {
+    let id = std.num.parse_i64(history) ?? fail NetworkError.MalformedResponse
+    if id < 0 { fail NetworkError.MalformedResponse }
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    if incoming > 0 && state_value(db, "history_id")? != .Some(history.clone()) {
+        let previous = arrivals(db)?
+        if incoming > std.u64.MAX - previous { fail Error.InvalidData }
+        set_state(db, "unread_arrivals", "${previous + incoming}")?
+    }
+    set_state(db, "history_id", history)?
+    let _ = confirm_checkpoint(db, id, now_ms)?
+    execute(db, "COMMIT")?
+}

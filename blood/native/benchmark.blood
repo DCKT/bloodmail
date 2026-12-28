@@ -1,0 +1,67 @@
+namespace rune_mail.native
+
+priv fn measure_navigation(mut app: App, db: mail.Database, name: str, keys: [str], presses: u64, held: bool)
+    needs { Platform, mail.Sqlite, std.sys.Stdio, std.sys.Clock, std.sys.Fs, rune_mail.html.Parser } fails { mail.Error } {
+    let samples: Vec<u64> = []
+    let patches: u64 = 0
+    let tick: u64 = 10
+    let key_kind = Platform.key_kind(false)
+    let repeat_kind = Platform.key_kind(true)
+    for press in 0..presses {
+        let kind = if held && press > 0 { repeat_kind } else { key_kind }
+        for key in keys {
+            let before = app.navigation_patches
+            let from = std.perf.now_ns()
+            let prior = app.state.selected
+            let effect = process(mut app, db, kind, key, tick)?
+            if !apply(mut app, db, effect)? || !render_navigation(mut app) { fail mail.Error.InvalidData }
+            if held {
+                let expected = if key == "j" { prior + 1 } else { prior - std.num.min(prior, 1) }
+                if app.state.selected != expected || app.state.selected == prior { fail mail.Error.InvalidData }
+            }
+            if key != "g" || app.keys.pending_text().is_empty() {
+                samples.push(std.perf.now_ns() - from)
+                patches += app.navigation_patches - before
+            }
+            tick += 10
+        }
+    }
+    samples.sort()
+    let count = samples.len()
+    if name == "nearby" && patches != count { fail mail.Error.InvalidData }
+    let line = "$name	$count	${samples[count / 2]}	${samples[(count * 95 - 1) / 100]}	${samples[count - 1]}	$patches\n"
+    std.sys.Stdio.write_out(line) catch { std.sys.IoError { .. } => fail mail.Error.InvalidData }
+}
+
+priv fn benchmark(mut app: App, db: mail.Database) -> u8
+    needs { Platform, mail.Sqlite, std.sys.Stdio, std.sys.Clock, std.sys.Fs, rune_mail.html.Parser } fails { mail.Error } {
+    if app.rows.len() < 361 { return 1 }
+    if Platform.open_benchmark() != 0 || !render(mut app) { return 1 }
+    measure_navigation(mut app, db, "nearby", ["j", "k"], 8, false)?
+    if app.state.selected != 0 { return 1 }
+    measure_navigation(mut app, db, "sequential", ["j"], 140, false)?
+    if app.state.selected != 140 || app.state.selected_id != "fixture-140" { return 1 }
+    measure_navigation(mut app, db, "reset", ["g", "g"], 1, false)?
+    if app.state.selected != 0 { return 1 }
+    measure_navigation(mut app, db, "held-j", ["j"], 140, true)?
+    if app.state.selected != 140 || app.state.selected_id != "fixture-140" { return 1 }
+    measure_navigation(mut app, db, "held-k", ["k"], 140, true)?
+    if app.state.selected != 0 || app.state.selected_id != "welcome" { return 1 }
+    measure_navigation(mut app, db, "page-forward", ["<C-d>"], 1, false)?
+    if app.state.selected == 0 { return 1 }
+    measure_navigation(mut app, db, "page-back", ["<C-u>"], 1, false)?
+    if app.state.selected != 0 { return 1 }
+    measure_navigation(mut app, db, "cross-forward", ["1", "2", "0", "j"], 3, false)?
+    if app.state.selected != 360 || app.state.selected_id != "fixture-360" { return 1 }
+    measure_navigation(mut app, db, "cross-back", ["1", "2", "0", "k"], 3, false)?
+    if app.state.selected != 0 { return 1 }
+    measure_navigation(mut app, db, "jump-last", ["G"], 1, false)?
+    if app.state.selected != app.rows.len() - 1 { return 1 }
+    measure_navigation(mut app, db, "jump-first", ["g", "g"], 1, false)?
+    if app.state.selected != 0 { return 1 }
+    measure_navigation(mut app, db, "reader", ["l"], 1, false)?
+    if app.state.pane != .Reader { return 1 }
+    measure_navigation(mut app, db, "back", ["h"], 1, false)?
+    if app.state.pane != .Mailbox || app.state.selected != 0 { return 1 }
+    0
+}

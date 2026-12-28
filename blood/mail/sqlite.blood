@@ -1,0 +1,190 @@
+namespace mail
+
+
+pub linear struct Database { priv raw: u64, priv lock_file: u64 }
+
+@repr(transparent) @derive(Copy)
+priv struct Statement { priv raw: u64 }
+
+@derive(Copy)
+pub enum Error {
+    Sqlite { code: i32 }
+    InvalidPath
+    InvalidData
+    WriterLock
+    DraftHeld
+    InvalidAction
+    SchemaTooNew { found: i64 }
+}
+
+pub extern service Sqlite {
+    fn open_db(path: std.ffi.CStr, mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    fn close_db(raw: u64) -> i32 = "sqlite3_close"
+    fn busy_timeout(raw: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn prepare_db(raw: u64, @ptr sql: [u8], length: i32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn bind_text(stmt: Statement, index: i32, @ptr value: [u8], length: i32, destroy: i64) -> i32 = "sqlite3_bind_text"
+    fn bind_blob(stmt: Statement, index: i32, @ptr value: [u8], length: u64, destroy: i64) -> i32 = "sqlite3_bind_blob64"
+    fn bind_int(stmt: Statement, index: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_null(stmt: Statement, index: i32) -> i32 = "sqlite3_bind_null"
+    fn step_stmt(stmt: Statement) -> i32 = "sqlite3_step"
+    fn finalize(stmt: Statement) -> i32 = "sqlite3_finalize"
+    fn column_type(stmt: Statement, col: i32) -> i32 = "sqlite3_column_type"
+    fn column_text(stmt: Statement, col: i32) -> u64 = "sqlite3_column_text"
+    fn column_blob(stmt: Statement, col: i32) -> u64 = "sqlite3_column_blob"
+    fn column_bytes(stmt: Statement, col: i32) -> i32 = "sqlite3_column_bytes"
+    fn column_int(stmt: Statement, col: i32) -> i64 = "sqlite3_column_int64"
+    fn copy_bytes(@ptr mut out: [u8], raw: u64, length: u64) -> u64 = "memcpy"
+    fn batch(raw: u64, sql: std.ffi.CStr, callback: u64, arg: u64, error: u64) -> i32 = "sqlite3_exec"
+    fn open_lock(path: std.ffi.CStr, mode: std.ffi.CStr) -> u64 = "fopen"
+    fn lock_fd(file: u64) -> i32 = "fileno"
+    fn try_lock(fd: i32, mode: i32) -> i32 = "flock"
+    fn close_lock(file: u64) -> i32 = "fclose"
+    fn last_insert_id(raw: u64) -> i64 = "sqlite3_last_insert_rowid"
+    fn changes(raw: u64) -> i64 = "sqlite3_changes64"
+}
+
+priv fn check(code: i32) fails { Error } {
+    if code != 0 { fail Error.Sqlite { code } }
+}
+
+priv fn open_flags(path: str, flags: i32, lock_file: u64) -> Database needs { Sqlite } fails { Error } {
+    let raw: u64 = 0
+    let code = provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail Error.InvalidPath }
+        Sqlite.open_db(cpath, mut raw, flags, 0)
+    }
+    if code != 0 {
+        if raw != 0 { let _ = Sqlite.close_db(raw) }
+        fail Error.Sqlite { code }
+    }
+    errdefer { let _ = Sqlite.close_db(raw) }
+    check(Sqlite.busy_timeout(raw, if flags == 1 { 100 } else { 5000 }))?
+    Database { raw, lock_file }
+}
+
+/// The caller owns the connection and closes it once after its final query.
+pub fn open(path: str) -> Database needs { Sqlite } fails { Error } {
+    open_flags(path, 1, 0)?
+}
+
+pub fn close(move db: Database) needs { Sqlite } {
+    let Database { raw, lock_file } = move db
+    let _ = Sqlite.close_db(raw)
+    if lock_file != 0 { let _ = Sqlite.close_lock(lock_file) }
+}
+
+priv fn prepare(db: Database, sql: str) -> Statement needs { Sqlite } fails { Error } {
+    if sql.len() > std.i32.MAX.to_u64() { fail Error.InvalidData }
+    let bytes: [u8] = sql
+    let raw: u64 = 0
+    check(Sqlite.prepare_db(db.raw, bytes, bytes.len.to_i32(), mut raw, 0))?
+    if raw == 0 { fail Error.InvalidData }
+    Statement { raw }
+}
+
+priv fn finish(stmt: Statement) needs { Sqlite } {
+    let _ = Sqlite.finalize(stmt)
+}
+
+priv fn bind_text(stmt: Statement, index: i32, value: str) needs { Sqlite } fails { Error } {
+    if value.len() > std.i32.MAX.to_u64() { fail Error.InvalidData }
+    let bytes: [u8] = value
+    // SQLite's SQLITE_TRANSIENT destructor sentinel asks it to copy the value.
+    let empty: [u8] = [0]
+    let data: [u8] = if bytes.len == 0 { empty } else { bytes }
+    check(Sqlite.bind_text(stmt, index, data, value.len().to_i32(), -1))?
+}
+
+priv fn step(stmt: Statement) -> bool needs { Sqlite } fails { Error } {
+    let code = Sqlite.step_stmt(stmt)
+    match code {
+        100 => true
+        101 => false
+        _ => fail Error.Sqlite { code }
+    }
+}
+
+priv fn copy_column(raw: u64, count: i32) -> Vec<u8> needs { Sqlite } {
+    if raw == 0 || count == 0 { return [] }
+    let length = count.to_u64()
+    let bytes = Vec.filled<u8>(length, 0)
+    let _ = Sqlite.copy_bytes(mut bytes, raw, length)
+    bytes
+}
+
+priv fn text(stmt: Statement, col: i32) -> str needs { Sqlite } fails { Error } {
+    let raw = Sqlite.column_text(stmt, col)
+    let bytes = copy_column(raw, Sqlite.column_bytes(stmt, col))
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail Error.InvalidData }
+}
+
+priv fn optional_text(stmt: Statement, col: i32) -> Option<str> needs { Sqlite } fails { Error } {
+    if Sqlite.column_type(stmt, col) == 5 { .None } else { .Some(text(stmt, col)?) }
+}
+
+priv fn execute(db: Database, sql: str) needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, sql)?
+    defer finish(stmt)
+    while step(stmt)? {}
+}
+
+priv fn batch(db: Database, sql: str) needs { Sqlite } fails { Error } {
+    provide { std.mem.Arena } {
+        let csql = std.ffi.CStr.from_str(sql) catch { std.Malformed { .. } => fail Error.InvalidData }
+        check(Sqlite.batch(db.raw, csql, 0, 0, 0))?
+    }
+}
+
+priv fn bind_params(stmt: Statement, values: [Param]) needs { Sqlite } fails { Error } {
+    let index: i32 = 1
+    for value in values {
+        bind_param(stmt, index, value)?
+        index += 1
+    }
+}
+
+priv fn bind_param(stmt: Statement, index: i32, value: Param) needs { Sqlite } fails { Error } {
+    match value {
+        .Text(s) => bind_text(stmt, index, s)?
+        .Blob(bytes) => {
+            let empty: [u8] = [0]
+            let data: [u8] = if bytes.is_empty() { empty } else { bytes }
+            check(Sqlite.bind_blob(stmt, index, data, bytes.len(), -1))?
+        }
+        .Int(n) => check(Sqlite.bind_int(stmt, index, n))?
+        .Null => check(Sqlite.bind_null(stmt, index))?
+    }
+}
+
+priv fn optional_param(value: Option<str>) -> Param {
+    match value {
+        .Some(s) => .Text(s.clone())
+        .None => .Null
+    }
+}
+
+priv fn run(db: Database, sql: str, values: [Param]) needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, sql)?
+    defer finish(stmt)
+    bind_params(stmt, values)?
+    while step(stmt)? {}
+}
+
+priv fn scalar(db: Database, sql: str, values: [Param]) -> i64 needs { Sqlite } fails { Error } {
+    let stmt = prepare(db, sql)?
+    defer finish(stmt)
+    bind_params(stmt, values)?
+    if !step(stmt)? { fail Error.InvalidData }
+    Sqlite.column_int(stmt, 0)
+}
+
+priv enum Param {
+    Text(str)
+    Blob(Vec<u8>)
+    Int(i64)
+    Null
+}
+
+pub fn data_version(db: Database) -> i64 needs { Sqlite } fails { Error } {
+    scalar(db, "PRAGMA data_version", [])?
+}

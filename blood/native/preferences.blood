@@ -1,0 +1,191 @@
+namespace rune_mail.native
+
+priv struct Preferences {
+    path: str = ""
+    source: str = ""
+    keys_path: str = ""
+    preset: rune_mail.keymap.Preset = .Vim
+    diagnostic: str = ""
+    theme: str = "system"
+    density: str = "comfortable"
+    accent: str = "indigo"
+    initials: bool = true
+    notifications: bool = true
+    send_delay: u64 = 10
+    days: u64 = 30
+}
+
+@derive(Copy)
+priv struct FileError {}
+
+priv fn private_read(path: str, limit: u64) -> str needs { Platform } fails { FileError } {
+    if path.is_empty() { return "" }
+    let bytes = Vec.filled<u8>(limit + 1, 0)
+    let size = Platform.read_private(std.bytes.of_str(path), mut bytes.items.slice_mut(0, limit + 1))
+    if size < 0 { fail FileError {} }
+    return std.text.from_utf8_slice(bytes.view_of()[0..size.to_u64()]) catch {
+        std.Malformed { .. } => { fail FileError {} },
+    }
+}
+
+priv fn private_write(path: str, expected: str, content: str, limit: u64) -> bool needs { Platform } {
+    if path.is_empty() { return true }
+    if content.len() > limit { return false }
+    let current = private_read(path, limit) catch { FileError { .. } => { return false } }
+    current == expected && Platform.write_private(std.bytes.of_str(path), std.bytes.of_str(content)) == 0
+}
+
+priv fn preference_kind(key: str) -> str {
+    match key {
+        "initials" | "notifications" => "boolean",
+        "send_undo_seconds" | "cache_days" => "integer",
+        _ => "text",
+    }
+}
+
+priv fn preference_value(key: str, value: str, kind: str) -> Option<str> {
+    let choices: Vec<str> = match key {
+        "theme" => ["system", "light", "dark"]
+        "density" => ["comfortable", "compact"]
+        "accent" => ["indigo", "jade", "rose", "ocean"]
+        "preset" => ["vim", "gmail"]
+        "notifications" | "initials" => {
+            if kind == "boolean" && (value == "true" || value == "false") { return .Some(value.clone()) }
+            return .None
+        }
+        "send_undo_seconds" | "cache_days" => {
+            if kind != "integer" { return .None }
+            let n = std.num.parse_u64(value) ?? return .None
+            if key == "cache_days" && (n == 0 || n > 3650) { return .None }
+            if key == "send_undo_seconds" && n > 300 { return .None }
+            return .Some("$n")
+        }
+        _ => return .None
+    }
+    if kind != "text" || !choices.contains(value) { return .None }
+    .Some(std.json.encode(value))
+}
+
+priv fn preferences(path: str, source: str) -> Preferences {
+    let p = Preferences { path: path.clone(), source: source.clone() }
+    let entries = rune_mail.keymap.scalar_entries(source) catch {
+        rune_mail.keymap.KeymapError { .. } => {
+            p.diagnostic = "Invalid settings.toml. Using defaults."
+            return p
+        },
+    }
+    for entry in entries {
+        if preference_value(entry.key, entry.value, entry.kind).is_none() || entry.key == "preset" {
+            p.diagnostic = "Some settings were ignored. Check settings.toml."
+            continue
+        }
+        match entry.key {
+            "theme" => { p.theme = entry.value.clone() },
+            "density" => { p.density = entry.value.clone() },
+            "accent" => { p.accent = entry.value.clone() },
+            "initials" => { p.initials = entry.value == "true" },
+            "notifications" => { p.notifications = entry.value == "true" },
+            "send_undo_seconds" => { p.send_delay = std.num.parse_u64(entry.value) ?? 10 },
+            "cache_days" => { p.days = std.num.parse_u64(entry.value) ?? 30 },
+            _ => {},
+        }
+    }
+    p
+}
+
+priv fn set_preference(source: str, key: str, rhs: str) -> str fails { FileError } {
+    let entries = rune_mail.keymap.scalar_entries(source) ?? fail FileError {}
+    for entry in entries {
+        if entry.key == key {
+            return "${source[0..entry.value_start]}$rhs${source[entry.end..source.len()]}"
+        }
+    }
+    // Root assignments must precede any table, including a signatures table.
+    let updated = "$key = $rhs\n$source"
+    let _ = rune_mail.keymap.scalar_entries(updated) ?? fail FileError {}
+    updated
+}
+
+priv fn apply_appearance(mut state: State, theme: str, density: str) needs { Platform } {
+    state.dark = theme == "dark" || (theme == "system" && Platform.system_dark())
+    state.compact = density == "compact"
+}
+
+priv fn prefs_apply(mut app: App) needs { Platform } {
+    apply_appearance(mut app.state, app.preferences.theme, app.preferences.density)
+    if !app.preferences.diagnostic.is_empty() { app.state.notice = app.preferences.diagnostic.clone() }
+}
+
+priv fn select_preset(mut app: App, value: str) needs { Platform } fails { FileError } {
+    let preset = rune_mail.keymap.Preset.from_name(value) ?? fail FileError {}
+    let path = app.preferences.keys_path
+    let source = private_read(path, 65536)?
+    let updated = set_preference(source, "preset", std.json.encode(value))?
+    let config = rune_mail.keymap.Config.parse(updated) ?? fail FileError {}
+    let map = rune_mail.keymap.Keymap.build(preset, config) ?? fail FileError {}
+    if !private_write(path, source, updated, 65536) { fail FileError {} }
+    app.keys = rune_mail.keymap.Engine.from_keymap(move map)
+    app.preferences.preset = preset
+}
+
+priv fn preference_action(mut app: App, action: str) needs { Platform } {
+    let args = action.split("/")
+    if args.len() != 3 || args[0] != "preference" { return }
+    let key = args[1]
+    let value = args[2]
+    if key == "preset" {
+        select_preset(mut app, value) catch {
+            FileError { .. } => { app.state.notice = "Could not save keyboard preset" },
+        }
+        return
+    }
+    let .Some(rhs) = preference_value(key, value, preference_kind(key)) else { return }
+    let source = app.preferences.source
+    let next = set_preference(source, key, rhs) catch {
+        FileError { .. } => { app.state.notice = "Could not read settings"; return },
+    }
+    let path = app.preferences.path
+    let updated = preferences(path, next)
+    if !private_write(path, source, next, 65536) {
+        app.state.notice = "Could not save settings"
+        return
+    }
+    updated.keys_path = app.preferences.keys_path.clone()
+    updated.preset = app.preferences.preset
+    app.preferences = updated
+    prefs_apply(mut app)
+    if app.live && key == "notifications" { Platform.notification_settings(app.preferences.notifications, true) }
+}
+
+priv fn configure_keys(path: str) -> rune_mail.keymap.Engine needs { Platform } {
+    let config = rune_mail.keymap.Config.parse(private_read(path, 65536) ?? "") ?? rune_mail.keymap.Config.empty()
+    let preset = config.preset ?? .Vim
+    let keymap = rune_mail.keymap.Keymap.build(preset, config) catch {
+        rune_mail.keymap.KeymapError { .. } => { return rune_mail.keymap.Engine.new(preset) },
+    }
+    rune_mail.keymap.Engine.from_keymap(move keymap)
+}
+
+test "settings honor typed values and retain unrelated TOML verbatim" {
+    let source = "'theme' = 'dark' # keep\ncache_days = 3650\nsend_undo_seconds = 0\nnotifications = false\n[signatures]\n'owner@example.invalid' = 'hello'\n"
+    let settings = preferences("", source)
+    assert settings.days == 3650 && settings.send_delay == 0
+    assert settings.theme == "dark" && !settings.notifications
+    let edited = set_preference(source, "theme", "\"light\"")?
+    assert edited == source.replace("'dark'", "\"light\"")
+    assert set_preference(source, "accent", "\"rose\"")? == "accent = \"rose\"\n$source"
+    let invalid = preferences("", "theme = 'dark'\ncache_days = 0\nsend_undo_seconds = 301\nnotifications = 'false'\n")
+    assert invalid.days == 30 && invalid.send_delay == 10 && invalid.notifications
+    assert invalid.theme == "dark"
+    assert !invalid.diagnostic.is_empty()
+    let broken = "theme = 'dark'\ninvalid = ["
+    assert preferences("", broken).theme == "system"
+    assert (try set_preference(broken, "density", "\"compact\"")).is_err()
+    assert (try set_preference("[theme]\nvalue = 1", "theme", "\"dark\"")).is_err()
+}
+
+test "preset switches preserve custom key bindings" {
+    let source = "preset = 'vim' # keep\n[normal.list]\n'j' = 'move_down'\n"
+    let edited = set_preference(source, "preset", "\"gmail\"")?
+    assert edited == source.replace("'vim'", "\"gmail\"")
+}
