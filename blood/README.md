@@ -31,6 +31,18 @@ verifies the extracted bundle, then publishes both files together in
 `target/blood/archives/bloodmail-0.1.0-17-arm64/`. It refuses to overwrite
 an existing archive. Launching the extracted app opens the same disposable demo.
 
+## GitHub Actions
+
+The **Tests** workflow runs `--verify` on pull requests and pushes to `main`
+using an Apple Silicon macOS 15 runner. To package a release, push a tag
+matching the version in `blood/native/package.blood`, such as `v0.1.0`, or
+run **Package release** manually from the Actions tab. The workflow uses
+its run number as the build number and runs the same checks through `--archive`.
+
+Download the workflow artifact and extract it to get the ad hoc signed app
+ZIP and its checksum. Run `shasum -a 256 -c *.zip.sha256` in that directory
+before opening the app ZIP.
+
 ## Try the demo
 
 Open **target/blood/Bloodmail.app** in Finder after building. Each launch copies the

@@ -1,0 +1,44 @@
+name: Package release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install pinned Blood compiler
+        run: ./blood/setup.sh
+      - name: Test and package Bloodmail
+        env:
+          RUNE_MAIL_OFFLINE: "1"
+          RUNE_MAIL_DB: ${{ runner.temp }}/mail.db
+          RUNE_MAIL_KEYS: ${{ runner.temp }}/keys.toml
+          RUNE_MAIL_SETTINGS: ${{ runner.temp }}/settings.toml
+        run: ./blood/build-app.sh --archive "$GITHUB_RUN_NUMBER"
+      - name: Check release tag against the packaged version
+        if: github.event_name == 'push'
+        run: |
+          archive="target/blood/archives/bloodmail-${GITHUB_REF_NAME#v}-$GITHUB_RUN_NUMBER-arm64"
+          if [[ ! -d "$archive" ]]; then
+            echo "Release tag must match the version in blood/native/package.blood" >&2
+            exit 1
+          fi
+      - name: Upload ZIP and SHA-256 checksum
+        uses: actions/upload-artifact@v7
+        with:
+          name: bloodmail-${{ github.run_number }}-arm64
+          path: |
+            target/blood/archives/*/*.zip
+            target/blood/archives/*/*.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
