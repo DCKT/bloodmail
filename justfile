@@ -30,7 +30,7 @@ demo: (_fixture "demo")
 
 # Build and open Bloodmail with synthetic mail (user only)
 blood: _build-blood
-    RUNE_MAIL_OFFLINE=1 "./target/blood/Bloodmail.app/Contents/MacOS/bloodmail"
+    RUNE_MAIL_OFFLINE=1 "./target/blood/Bloodmail.app/Contents/MacOS/bloodmail" --demo
 
 # Verify the offline app in a windowless fixture
 smoke: (_fixture "smoke")

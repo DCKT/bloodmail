@@ -913,6 +913,7 @@ priv struct Launch {
     tree: str = ""
     script: str = ""
     fixture: bool = false
+    demo: bool = false
     bench: bool = false
     fixture_accounts: bool = false
     mailto: str = ""
@@ -1148,24 +1149,17 @@ priv fn run(db: mail.Database, mut options: Launch) -> u8
 }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Usage: bloodmail --live [--db PATH] | --fixture ABSOLUTE_TEMP_DB [--fixture-writes] [--tree NEW_TEMP_OUTPUT [--script TEMP_JSON]]")
+    std.sys.Stdio.eprintln("Usage: bloodmail | --live [--db PATH] | --demo | --demo-tree NEW_TEMP_OUTPUT | --fixture ABSOLUTE_TEMP_DB [--fixture-writes] [--tree NEW_TEMP_OUTPUT [--script TEMP_JSON]]")
     2
 }
 
-priv fn start(args: [str]) -> u8 needs { Platform, mail.Sqlite, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, rune_mail.html.Parser } fails { mail.Error } {
-    if args.is_empty() || (args.len == 2 && args[0] == "--demo-tree" && !args[1].is_empty()) {
-        let bytes = Vec.filled<u8>(1024, 0)
-        let size = Platform.demo_path(mut bytes.items.slice_mut(0, 1024))
-        if size <= 0 { return usage() }
-        defer Platform.demo_cleanup()
-        let path = std.text.from_utf8_slice(bytes.view_of()[0..size.to_u64()]) ?? ""
-        if !fixture_allowed(path) { return usage() }
-        let settings = "${path}.settings.toml"
-        let tree = if args.is_empty() { "" } else { args[1].clone() }
-        let options = Launch { path, settings, tree, fixture: true, writes: true }
-        let db = mail.open(options.path)?
-        defer mail.close(move db)
-        return run(db, mut options)?
+priv fn launch_options(args: [str]) -> Option<Launch> {
+    if args.is_empty() { return .Some(Launch { live: true }) }
+    if args.len == 1 && args[0] == "--demo" {
+        return .Some(Launch { demo: true, fixture: true, writes: true })
+    }
+    if args.len == 2 && args[0] == "--demo-tree" && !args[1].is_empty() && !args[1].starts_with("--") {
+        return .Some(Launch { demo: true, fixture: true, writes: true, tree: args[1].clone() })
     }
     let options = Launch {}
     let i: u64 = 0
@@ -1186,9 +1180,9 @@ priv fn start(args: [str]) -> u8 needs { Platform, mail.Sqlite, std.sys.Env, std
             i += 1
             continue
         }
-        if i + 1 >= args.len() { return usage() }
+        if i + 1 >= args.len() { return .None }
         let value = args[i + 1]
-        if value.is_empty() || value.starts_with("--") { return usage() }
+        if value.is_empty() || value.starts_with("--") { return .None }
         match key {
             "--bench-navigation" if options.path.is_empty() => {
                 options.path = value.clone()
@@ -1203,11 +1197,39 @@ priv fn start(args: [str]) -> u8 needs { Platform, mail.Sqlite, std.sys.Env, std
             "--tree" if options.tree.is_empty() => { options.tree = value.clone() },
             "--mailto" if options.mailto.is_empty() => { options.mailto = value.clone() },
             "--script" if options.script.is_empty() => { options.script = value.clone() },
-            _ => { return usage() },
+            _ => { return .None },
         }
         i += 2
     }
-    if options.fixture == options.live { return usage() }
+    if options.fixture == options.live { return .None }
+    .Some(move options)
+}
+
+test "Finder launches the live mailbox and the bundled demo requires an explicit flag" {
+    let empty: Vec<str> = []
+    let normal = launch_options(empty.view_of()) ?? Launch {}
+    assert normal.live && !normal.fixture && !normal.demo
+    let demo: Vec<str> = ["--demo"]
+    let offline = launch_options(demo.view_of()) ?? Launch {}
+    assert offline.demo && offline.fixture && offline.writes && !offline.live
+    let mixed: Vec<str> = ["--demo", "--live"]
+    assert launch_options(mixed.view_of()).is_none()
+}
+
+priv fn start(args: [str]) -> u8 needs { Platform, mail.Sqlite, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, rune_mail.html.Parser } fails { mail.Error } {
+    let options = launch_options(args) ?? return usage()
+    if options.demo {
+        let bytes = Vec.filled<u8>(1024, 0)
+        let size = Platform.demo_path(mut bytes.items.slice_mut(0, 1024))
+        if size <= 0 { return usage() }
+        defer Platform.demo_cleanup()
+        options.path = std.text.from_utf8_slice(bytes.view_of()[0..size.to_u64()]) ?? ""
+        if !fixture_allowed(options.path) { return usage() }
+        options.settings = "${options.path}.settings.toml"
+        let db = mail.open(options.path)?
+        defer mail.close(move db)
+        return run(db, mut options)?
+    }
     if options.bench && (!mail.offline() || options.writes || options.fixture_accounts ||
         !options.tree.is_empty() || !options.script.is_empty() || !options.mailto.is_empty()) { return usage() }
     options.settings = std.sys.Env.var("RUNE_MAIL_SETTINGS") ?? ""

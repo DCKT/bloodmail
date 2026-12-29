@@ -1,6 +1,6 @@
 Package {
     name: "rune_mail.native"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "rune_mail.native.main"
     deps: [
         Dep { name: "rune_mail.keymap", source: .Path { path: "../keymap" } }

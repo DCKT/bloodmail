@@ -28,8 +28,9 @@ scripts. The bundle includes the MIT license and has an ad hoc local signature.
 To create a versioned local ZIP and SHA-256 checksum, run
 `./blood/build-app.sh --archive 17` with a positive build number. The command
 verifies the extracted bundle, then publishes both files together in
-`target/blood/archives/bloodmail-0.1.0-17-arm64/`. It refuses to overwrite
-an existing archive. Launching the extracted app opens the same disposable demo.
+`target/blood/archives/bloodmail-0.1.1-17-arm64/`. It refuses to overwrite
+an existing archive. Opening the extracted app in Finder starts the Gmail
+mailbox or prompts you to sign in.
 
 ## GitHub Actions
 
@@ -43,8 +44,8 @@ choose one of these options.
 
 - In **Actions → Package release → Run workflow**, select `main`, check the
   publish box and run the workflow. After verification, the workflow creates
-  the tag (for example, `v0.1.0`) at the commit it built.
-- Push a matching tag such as `v0.1.0` on the commit to release. A mismatched
+  the tag (for example, `v0.1.1`) at the commit it built.
+- Push a matching tag such as `v0.1.1` on the commit to release. A mismatched
   version fails before the build starts.
 
 Both paths publish a GitHub Release with generated notes, the Apple Silicon
@@ -59,7 +60,8 @@ the downloaded app on first launch.
 
 ## Try the demo
 
-Open **target/blood/Bloodmail.app** in Finder after building. Each launch copies the
+Run `just blood` or `./target/blood/Bloodmail.app/Contents/MacOS/bloodmail --demo`
+after building. Each demo launch copies the
 bundled 511-thread mailbox to a private temporary directory. Mail actions,
 drafts, snoozes, saved searches and settings use that copy. Normal exit removes
 the directory. To try the standalone binary with a similar temporary fixture,
@@ -81,16 +83,13 @@ physical input-to-display latency.
 ## Connect Gmail
 
 Set up your own [Gmail OAuth desktop client](../README.md#connect-your-gmail),
-then run `just run` to build and launch Bloodmail in live mode and choose **Sign In**.
-
-To launch an existing build, run
-
-```sh
-./target/blood/Bloodmail.app/Contents/MacOS/bloodmail --live
-```
+then open **Bloodmail.app** in Finder and choose **Sign In**. You can also
+build and launch with `just run`. Running the executable without arguments
+uses the same mailbox as `--live`. With `RUNE_MAIL_OFFLINE=1`, both forms
+refuse to start the live mailbox.
 
 The app and CLI share the [default database and Keychain service](../README.md#connect-your-gmail).
-Use `--db PATH` for the app or set `RUNE_MAIL_DB` for both. The app reads
+Use `--live --db PATH` for the app or set `RUNE_MAIL_DB` for both. The app reads
 `settings.toml` and `keys.toml` alongside the OAuth client file by default.
 Set `RUNE_MAIL_SETTINGS`, `RUNE_MAIL_KEYS` or `RUNE_MAIL_CLIENT_SECRET` to
 override those paths individually.
@@ -130,9 +129,7 @@ Bloodmail can’t register as the default email app.
 
 ## Current limits
 
-The bundle opens in demo mode by default and requires `--live` for account
-access. It handles reader mailto links and explicit `--mailto` arguments.
+The app handles reader mailto links and explicit `--mailto` arguments.
 System mailto registration, Developer ID signing and notarization remain open.
-Live authorization, delivery, native window behavior and physical input latency
-still need testing. See the [handoff](../docs/agents/handoffs/blood.md) for
-fixture coverage and benchmark results.
+The offline checks do not exercise Gmail authorization, delivery, native
+window behavior or physical input latency.

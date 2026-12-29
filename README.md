@@ -6,19 +6,28 @@
 
 Bloodmail is a keyboard-first Gmail client for macOS, written in [Blood](https://github.com/anomalyco/blood) with AppKit and WebKit. It caches mail in SQLite so you can browse and search locally while Gmail sync runs in the background. Each account has its own mailbox, and **All accounts** combines their inboxes.
 
-**Alpha.** The offline demo works with synthetic mail. Live Gmail authorization, sync and delivery still need real-account testing.
+**Alpha.** Starting with v0.1.1, opening Bloodmail in Finder uses your configured Gmail accounts. For first-time setup, [connect your Gmail](#connect-your-gmail).
 
-## Try the offline demo
+## Build from source
 
 Use an Apple Silicon Mac with macOS 15 or later, Xcode Command Line Tools and Python 3.9+ with SQLite FTS5. From the repository root, run
 
 ```sh
 ./blood/setup.sh
 ./blood/build-app.sh --verify
-open target/blood/Bloodmail.app
 ```
 
-Setup installs the pinned Blood compiler under `target/blood/`. The build runs native tests and windowless checks, then publishes the locally signed app and `bloodmail-cli`. Each launch from Finder opens a fresh copy of the bundled 511-thread mailbox. You can try archiving, composing and undoing sends without a Google account. The demo discards changes on exit.
+Setup installs the pinned Blood compiler under `target/blood/`. The build runs native tests and windowless checks, then publishes the locally signed app and `bloodmail-cli`. Open `target/blood/Bloodmail.app` in Finder to use Gmail.
+
+## Try the offline demo
+
+Run `just blood` or start the built app with the demo flag.
+
+```sh
+./target/blood/Bloodmail.app/Contents/MacOS/bloodmail --demo
+```
+
+Each demo session opens a fresh copy of the bundled 511-thread mailbox. You can try archiving, composing and undoing sends without a Google account. The demo discards changes on exit.
 
 ## Keyboard shortcuts
 
@@ -72,11 +81,7 @@ For live use, create a personal OAuth client in the [Google Cloud console](https
 2. Configure the OAuth consent screen in **Google Auth Platform**. For an external app in testing, add your Gmail address as a test user. Testing refresh tokens expire after seven days.
 3. Add the `https://www.googleapis.com/auth/gmail.modify` scope under **Data Access**. It lets Bloodmail read, modify and send mail.
 4. Under **Clients**, create a **Desktop app** OAuth client. Download its JSON file to `~/.config/rune-mail/client_secret.json`. Create the directory first if needed.
-5. Launch live mode from the repository root, choose **Sign In** and authorize the account in your browser.
-
-```sh
-./target/blood/Bloodmail.app/Contents/MacOS/bloodmail --live
-```
+5. Open **Bloodmail.app** in Finder, choose **Sign In** and authorize the account in your browser.
 
 Bloodmail saves the refresh token in Keychain under the service `rune-mail`. The initial sync defaults to the last 30 days of Inbox mail. The live reader sanitizes HTML and may load remote images when you open a thread.
 
