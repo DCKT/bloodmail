@@ -100,8 +100,8 @@ priv fn bind_scope(stmt: Statement, scope: str) needs { Sqlite } fails { Error }
 priv fn summary(stmt: Statement) -> ThreadSummary needs { Sqlite } fails { Error } {
     ThreadSummary {
         id: text(stmt, 0)?
-        subject: text(stmt, 1)?
-        snippet: text(stmt, 2)?
+        subject: mailbox_text(text(stmt, 1)?)
+        snippet: mailbox_text(text(stmt, 2)?)
         senders: text(stmt, 3)?
         last_date: Sqlite.column_int(stmt, 4)
         message_count: Sqlite.column_int(stmt, 5).to_u64()
@@ -200,7 +200,7 @@ pub fn thread(db: Database, id: str) -> Vec<Message> needs { Sqlite } fails { Er
             id: message
             thread_id: text(stmt, 1)?
             internal_date: Sqlite.column_int(stmt, 2)
-            snippet: text(stmt, 3)?
+            snippet: mailbox_text(text(stmt, 3)?)
             subject: text(stmt, 4)?
             from_addr: text(stmt, 5)?
             to_addr: text(stmt, 6)?

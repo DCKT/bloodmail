@@ -28,6 +28,17 @@ test "thread cards isolate styles and number links across messages" {
     }
 }
 
+test "reader preserves decoded Unicode regardless of the HTML charset declaration" {
+    provide { Parser } {
+        for head in ["", "<meta charset='utf-8'>", "<meta http-equiv='Content-Type' content='text/html; charset=iso-8859-1'>"] {
+            let source = "<html><head>$head</head><body><p title='Réunion'>Sécurité à Montréal 🐈 &amp; 東京</p></body></html>"
+            let doc = ThreadDoc.build("Unicode", [MessageInput { body: ready(source) }], RenderOptions {})
+            assert doc.html.contains("title=\"Réunion\"")
+            assert doc.html.contains("Sécurité à Montréal 🐈 &amp; 東京")
+        }
+    }
+}
+
 test "the original hostile reader fixture cannot emit active markup" {
     provide { Parser, std.sys.Host } {
         let path = "crates/spike-html/fixtures/10-hostile.html"
@@ -54,9 +65,9 @@ test "copy markup restores only approved link tokens and excludes styling" {
     }
 }
 
-test "CID images resolve only in their message and external sources stay inert" {
+test "CID images resolve locally and only the live reader loads remote images" {
     provide { Parser } {
-        let source = "<img src='cid:logo%40example.test'><img src='https://images.example.test/pixel'><img src='https://user@images.example.test/private'>"
+        let source = "<img src='cid:logo%40example.test'><img src='https://images.example.test/pixel?x=1&amp;y=2'><img src='https://user@images.example.test/private'><img src='file:///private.png'>"
         let messages: Vec<MessageInput> = [
             MessageInput { body: ready(source), cids: [Cid { id: "<LOGO@example.test>", bytes: [137, 80, 78, 71, 13, 10, 26, 10] }] },
             MessageInput { body: ready(source) },
@@ -65,9 +76,11 @@ test "CID images resolve only in their message and external sources stay inert" 
         assert offline.html.split("data:image/png;base64,").len() == 2
         assert !offline.html.contains("images.example.test")
         let online = ThreadDoc.build("Images", messages, RenderOptions { remote_images: true })
-        assert online.html.contains("src=\"rm-image:https://images.example.test/pixel\"")
+        assert online.html.contains("src=\"https://images.example.test/pixel?x=1&amp;y=2\"")
+        assert online.html.contains("img-src cid: data: http: https:")
         assert !online.html.contains("user@images.example.test")
-        assert !online.html.contains("src=\"https:")
+        assert !online.html.contains("file:///private.png")
+        assert !online.html.contains("rm-image:")
     }
 }
 

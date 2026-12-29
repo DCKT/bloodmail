@@ -67,7 +67,9 @@ physical input-to-display latency.
 ## Connect Gmail
 
 Set up your own [Gmail OAuth desktop client](../README.md#connect-your-gmail),
-then launch Bloodmail in live mode and choose **Sign In**.
+then run `just run` to build and launch Bloodmail in live mode and choose **Sign In**.
+
+To launch an existing build, run
 
 ```sh
 ./target/blood/Bloodmail.app/Contents/MacOS/bloodmail --live

@@ -18,7 +18,7 @@ atomically. It refuses to overwrite a bundle at that path. Choose another build 
 if you want to keep an existing bundle and build a second one. The script does not use any
 distribution identity.
 
-`just run` uses `package.sh --for-run` to maintain a separate signed bundle at
+`just rust` uses `package.sh --for-run` to maintain a separate signed bundle at
 `$CARGO_TARGET_DIR/run/rune-mail.app` so macOS can identify the app for notifications.
 Only this generated copy is refreshed on rebuild. The standalone package is left alone.
 

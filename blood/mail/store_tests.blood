@@ -51,6 +51,25 @@ test "folder scope and keyset pagination preserve date ties" {
     }
 }
 
+test "cached mailbox previews decode character references once and preserve literal text" {
+    provide { Sqlite } {
+        let db = fixture()?
+        defer close(move db)
+        let preview = "Café d&#39;été &amp; &#x1F680; <tag> &amp;#39; &#0; &unknown;"
+        let expected = "Café d'été & 🚀 <tag> &#39; &#0; &unknown;"
+        let subject = "L&#39;été"
+        let values: Vec<Param> = [.Text(subject), .Text(preview)]
+        run(db, "UPDATE threads SET subject = ?, snippet = ? WHERE id = 'b'", values)?
+        run(db, "UPDATE messages SET subject = ?, snippet = ? WHERE id = 'b1'", values)?
+        let row = list(db, "INBOX", 1, 0)?[0]
+        assert row.subject == "L'été"
+        assert row.snippet == expected
+        assert thread(db, "b")?[0].snippet == expected
+        assert search(db, "-is:unread", 10)?[0].excerpt == expected
+        assert search(db, "Olives", 10)?[0].excerpt == "[Olives]"
+    }
+}
+
 test "thread detail preserves empty and absent fields, bytes, order, and UTF-8" {
     provide { Sqlite } {
         let db = fixture()?

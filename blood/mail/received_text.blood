@@ -38,6 +38,29 @@ priv fn mime_entity_value(raw: str) -> u32 {
     }
 }
 
+// Gmail previews contain character references in otherwise plain text.
+// Decode once on read so existing caches work and literal markup stays visible.
+priv fn mailbox_text(input: str) -> str {
+    let start = input.find("&") catch { NotFound { .. } => return input.clone() }
+    let output = ""
+    let copied: u64 = 0
+    while start < input.len() {
+        let limit = input.floor_char_boundary(std.num.min(input.len(), start + 12))
+        let end = start + (input[start..limit].find(";") ?? (limit - start))
+        if end < limit {
+            let value = mime_entity_value(input[start + 1..end])
+            if value >= 32 && value != 127 {
+                output.push(input[copied..start])
+                std.text.push_scalar(mut output, value)
+                copied = end + 1
+            }
+        }
+        start = input.find_from("&", start + 1) ?? input.len()
+    }
+    output.push(input[copied..input.len()])
+    output
+}
+
 // Search and replies need plain text even when the sender provided only HTML.
 // This conversion produces text only; rendering HTML uses the reader sanitizer.
 priv fn mime_html_text(html: str) -> str {

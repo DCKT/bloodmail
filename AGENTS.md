@@ -31,7 +31,7 @@ Keep the keypress path local and network work in the background. Measure release
 
 ## Bloodmail verification
 
-Use the pinned compiler under `target/blood/toolchains/`. The user can install it locally with `./blood/setup.sh`. With the compiler installed, run `./blood/build-app.sh --verify` from the repository root. This runs native tests, compiler checks, lint, packaging and offline verification. Use `./blood/verify-app.sh` to check an existing bundle. The `just blood` recipe opens a visible demo. The other build and test recipes target Rust.
+Use the pinned compiler under `target/blood/toolchains/`. The user can install it locally with `./blood/setup.sh`. With the compiler installed, run `./blood/build-app.sh --verify` from the repository root. This runs native tests, compiler checks, lint, packaging and offline verification. Use `./blood/verify-app.sh` to check an existing bundle. The `just blood` recipe opens a visible demo. The user runs `just run` for live Bloodmail and `just rust` for the live Rust app.
 
 Bloodmail still uses these repository files. Preserve them or update their consumers when relocating the Rust workspace.
 

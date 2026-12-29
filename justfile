@@ -16,8 +16,12 @@ build: _prepare
 clean: _prepare
     cargo clean --profile dev
 
-# Open the production app with your Gmail configuration (user only)
-run: _prepare
+# Build and open Bloodmail with your Gmail configuration (user only)
+run: _build-blood
+    "./target/blood/Bloodmail.app/Contents/MacOS/bloodmail" --live
+
+# Open the Rust app with your Gmail configuration (user only)
+rust: _prepare
     packaging/macos/package.sh --for-run
     "$CARGO_TARGET_DIR/run/rune-mail.app/Contents/MacOS/rune-mail"
 
@@ -25,9 +29,7 @@ run: _prepare
 demo: (_fixture "demo")
 
 # Build and open Bloodmail with synthetic mail (user only)
-blood:
-    mkdir -p "$TMPDIR"
-    ./blood/build-app.sh
+blood: _build-blood
     RUNE_MAIL_OFFLINE=1 "./target/blood/Bloodmail.app/Contents/MacOS/bloodmail"
 
 # Verify the offline app in a windowless fixture
@@ -56,6 +58,11 @@ package: _prepare
 [positional-arguments]
 rmail *args: _prepare
     cargo run --locked --release -p mail-core --bin rmail -- "$@"
+
+[private]
+_build-blood:
+    mkdir -p "$TMPDIR"
+    ./blood/build-app.sh
 
 [private]
 _prepare:

@@ -306,7 +306,7 @@ notifications = true
 - `initials` toggles locally drawn sender avatars in mailbox and search lists.
 - `density` accepts `comfortable` (64-point rows) and `compact` (50-point rows with
   two lines). It applies to mailbox and search lists and their keyboard paging.
-- `notifications` defaults to `true`. A saved `false` keeps alerts off. Launch with `just run` or the packaged app for macOS permission. The first request prompts you. If you previously denied permission, choose **On** under **Settings → Mail** to open macOS notification settings. When switching from Off, save first. Alerts show only the count of new unread Inbox messages while the app is inactive. Offline demos and standalone binaries skip notifications.
+- `notifications` defaults to `true`. A saved `false` keeps alerts off. Launch with `just rust` or the packaged app for macOS permission. The first request prompts you. If you previously denied permission, choose **On** under **Settings → Mail** to open macOS notification settings. When switching from Off, save first. Alerts show only the count of new unread Inbox messages while the app is inactive. Offline demos and standalone binaries skip notifications.
 - `cache_days` accepts integers from 1 to 3650. It sets the Gmail listing window for the
   initial sync and a full resync. Existing cached mail, drafts and pending work remain
   on disk when the window shrinks. Normal sync still reconciles mail deleted on Gmail.

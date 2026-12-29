@@ -310,7 +310,8 @@ priv fn search_snapshot(db: Database, clauses: [Clause], limit: u64) -> Vec<Sear
     for i in 0..count {
         let item = ranked[i]
         let .Some(thread) = thread_summary(db, item.id)? else { fail Error.InvalidData }
-        rows.push(SearchHit { thread, excerpt: excerpts.lookup(item.key) ?? item.excerpt.clone() })
+        let excerpt = if has_positive { excerpts.lookup(item.key) ?? item.excerpt.clone() } else { mailbox_text(item.excerpt) }
+        rows.push(SearchHit { thread, excerpt: move excerpt })
     }
     rows
 }

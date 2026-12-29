@@ -11,8 +11,12 @@ static char *copy_string(NSString *string) {
 
 void *rmail_html_parse(const char *text, int length) {
     @autoreleasepool {
-        NSData *bytes = [NSData dataWithBytes:text length:(NSUInteger)length];
-        NSXMLDocument *doc = [[NSXMLDocument alloc] initWithData:bytes
+        // MIME decoding has already resolved the charset. Parse Unicode text
+        // so HTML encoding detection can't reinterpret the UTF-8 bytes.
+        NSString *html = [[NSString alloc] initWithBytes:text length:(NSUInteger)length
+            encoding:NSUTF8StringEncoding];
+        if (!html) return NULL;
+        NSXMLDocument *doc = [[NSXMLDocument alloc] initWithXMLString:html
             options:(NSXMLDocumentTidyHTML | NSXMLNodeLoadExternalEntitiesNever) error:NULL];
         return (__bridge_retained void *)doc;
     }

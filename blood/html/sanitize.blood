@@ -131,7 +131,7 @@ priv fn image_source(value: str, cids: [Cid], mut context: RenderContext) -> str
     if context.remote_images && (lower.starts_with("http://") || lower.starts_with("https://")) {
         if safe_link(source, "") is .Some(link) {
             let parsed = std.url.parse(link.url) catch { std.Malformed { .. } => return "" }
-            if parsed.userinfo.is_empty() { return "rm-image:${link.url}" }
+            if parsed.userinfo.is_empty() { return link.url.clone() }
         }
     }
     ""
