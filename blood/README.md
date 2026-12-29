@@ -34,14 +34,28 @@ an existing archive. Launching the extracted app opens the same disposable demo.
 ## GitHub Actions
 
 The **Tests** workflow runs `--verify` on pull requests and pushes to `main`
-using an Apple Silicon macOS 15 runner. To package a release, push a tag
-matching the version in `blood/native/package.blood`, such as `v0.1.0`, or
-run **Package release** manually from the Actions tab. The workflow uses
-its run number as the build number and runs the same checks through `--archive`.
+using an Apple Silicon macOS 15 runner. **Package release** runs the same
+checks through `--archive` and uses the workflow run number as the build number.
 
-Download the workflow artifact and extract it to get the ad hoc signed app
-ZIP and its checksum. Run `shasum -a 256 -c *.zip.sha256` in that directory
-before opening the app ZIP.
+To publish a version, set `version` in `blood/native/package.blood` to an
+unused `major.minor.patch` version and merge the change into `main`. Then
+choose one of these options.
+
+- In **Actions → Package release → Run workflow**, select `main`, check the
+  publish box and run the workflow. After verification, the workflow creates
+  the tag (for example, `v0.1.0`) at the commit it built.
+- Push a matching tag such as `v0.1.0` on the commit to release. A mismatched
+  version fails before the build starts.
+
+Both paths publish a GitHub Release with generated notes, the Apple Silicon
+app ZIP and its SHA-256 checksum. The workflow refuses to move an existing
+tag or replace a published release. To test packaging without publishing,
+run the workflow manually with the box unchecked and extract the Actions artifact.
+
+Download both release files into the same directory and run
+`shasum -a 256 -c *.zip.sha256` there before extracting the app ZIP.
+The app is ad hoc signed and has no Apple notarization. macOS may block
+the downloaded app on first launch.
 
 ## Try the demo
 
